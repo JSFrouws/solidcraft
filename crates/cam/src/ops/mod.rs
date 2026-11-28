@@ -10,6 +10,7 @@
 
 pub mod laser;
 pub mod multi_axis;
+pub(crate) mod scallop_rings;
 pub mod three_d;
 pub mod turning;
 pub mod two_d;

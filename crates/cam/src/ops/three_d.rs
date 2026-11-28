@@ -6,6 +6,7 @@ use solidcore_record::{Vec2, Vec3};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
 
+use super::scallop_rings::Rule as ScallopRule;
 use super::two_d::{adaptive_level, pocket_level, raster_passes, round_corners};
 use super::{Context, Direction, OpKind, default_stepover, levels, sample_segment, simplify3};
 use crate::heightmap::HeightMap;
@@ -620,116 +621,84 @@ fn waterline(
 }
 
 fn scallop(op: &Operation, ctx: &Context, stepover: f64, direction: Direction) -> Result<(Toolpath, Notice)> {
+    // The ridge height evens out the finish where the surface curves; the plain distance
+    // between passes ([`ScallopRule::Distance`]) is kept for comparison.
+    scallop_with(op, ctx, stepover, direction, ScallopRule::Cusp)
+}
+
+/// Scallop finishing: rings grown from the boundary inward on the surface itself (see
+/// [`super::scallop_rings`]), each dropped on the part and linked to the next.
+pub(crate) fn scallop_with(op: &Operation, ctx: &Context, stepover: f64, direction: Direction, rule: ScallopRule) -> Result<(Toolpath, Notice)> {
     let tool = ctx.tool;
     let vtool = ctx.virtual_tool();
     let stepover = if stepover > 0.0 { stepover } else { default_stepover(tool, true) };
-    let surf = Surface::build(ctx, &vtool)?;
-    // Geodesic distance over the CL surface from the boundary (Dijkstra on the grid).
-    let m = &surf.map;
-    let n = m.z.len();
-    let mut dist = vec![f64::INFINITY; n];
-    let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(OrdF, usize)>> = std::collections::BinaryHeap::new();
-    let idx = |i: usize, j: usize| j * m.nx + i;
-    for j in 0..m.ny {
-        for i in 0..m.nx {
-            let k = idx(i, j);
-            if !m.z[k].is_finite() {
-                continue;
-            }
-            // Boundary cell: a neighbour is blocked.
-            let mut edge = false;
-            for (di, dj) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)] {
-                let (ii, jj) = (i as i64 + di, j as i64 + dj);
-                if ii < 0 || jj < 0 || ii >= m.nx as i64 || jj >= m.ny as i64 || !m.z[idx(ii as usize, jj as usize)].is_finite() {
-                    edge = true;
-                }
-            }
-            if edge {
-                dist[k] = 0.0;
-                heap.push(std::cmp::Reverse((OrdF(0.0), k)));
-            }
-        }
-    }
-    let mut guard = 0usize;
-    while let Some(std::cmp::Reverse((OrdF(d), k))) = heap.pop() {
-        guard += 1;
-        if guard > n * 10 {
-            break;
-        }
-        if d > dist[k] {
-            continue;
-        }
-        let (i, j) = (k % m.nx, k / m.nx);
-        for (di, dj) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
-            let (ii, jj) = (i as i64 + di, j as i64 + dj);
-            if ii < 0 || jj < 0 || ii >= m.nx as i64 || jj >= m.ny as i64 {
-                continue;
-            }
-            let kk = idx(ii as usize, jj as usize);
-            if !m.z[kk].is_finite() {
-                continue;
-            }
-            let dxy = ((di * di + dj * dj) as f64).sqrt() * m.cell;
-            let dz = m.z[kk] - m.z[k];
-            let nd = d + (dxy * dxy + dz * dz).sqrt();
-            if nd < dist[kk] {
-                dist[kk] = nd;
-                heap.push(std::cmp::Reverse((OrdF(nd), kk)));
-            }
-        }
-    }
-    let dmap =
-        HeightMap { origin: m.origin, cell: m.cell, nx: m.nx, ny: m.ny, z: dist.iter().map(|d| if d.is_finite() { *d } else { -1.0 }).collect() };
-    let max_d = dist.iter().copied().filter(|d| d.is_finite()).fold(0.0, f64::max);
-    let rings = ((max_d / stepover).floor() as usize).min(100_000);
+    let boundary = ctx.boundary()?;
+    let floor = ctx.heights.bottom.min(ctx.model_z().0) - 1.0;
+    let (bottom, top) = (ctx.heights.bottom, ctx.heights.top.max(ctx.heights.bottom));
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let eval = |p: Vec2| match ctx.drop(&vtool, p, floor) {
+        Some(c) if c.z >= bottom && c.z <= top => (Vec3::new(p.x, p.y, c.z), c.normal),
+        Some(c) => (Vec3::new(p.x, p.y, c.z.clamp(bottom, top)), up),
+        None => (Vec3::new(p.x, p.y, floor.clamp(bottom, top)), up),
+    };
     let step = sample_step(ctx);
+    let ball = matches!(vtool.kind, crate::tool::ToolKind::BallEnd);
+    // Where the boundary is the part's own outline, a ball is taken to the faces' edges.
+    let plan = &ctx.boundary;
+    let own = plan.source == crate::boundary::Source::Part && plan.containment != crate::boundary::Containment::Inside && plan.offset == 0.0;
+    let edge = match ctx.model {
+        Some(m) if ball && own => Some(crate::boundary::silhouette(m, ctx.tolerance)?),
+        _ => None,
+    };
+    let reach = if edge.is_some() { vtool.radius() } else { 0.0 };
+    // The part's own surface under a point: where a needle comes to rest.
+    let needle = crate::tool::Tool { diameter: ctx.tolerance.max(1e-3), ..vtool.clone() };
+    let normal = |p: Vec2| ctx.model.and_then(|m| m.drop(&needle, &crate::frame::Frame::IDENTITY, p, floor)).map_or(up, |c| c.normal);
+    let grow = super::scallop_rings::Grow {
+        stepover,
+        spacing: (stepover * 0.5).clamp(step.min(0.25), 2.0),
+        radius: if ball { vtool.radius() } else { 0.0 },
+        rule,
+        tolerance: ctx.tolerance,
+        eval: &eval,
+        edge: edge.as_deref().map(|e| (e, &normal as super::scallop_rings::Normal)),
+        reach,
+    };
+    let rings = super::scallop_rings::rings(&boundary, &grow)?;
+    // The rings need no height map: every point is an exact drop. The first ring may run up to
+    // the tool radius outside the boundary (to reach the part's edge), so passes and links are
+    // held to the boundary grown by that.
+    let b = polyline::bounds_of(&boundary);
+    let held = if reach > 0.0 { offset::offset_set(&boundary, reach + stepover, ctx.tolerance.max(1e-3))? } else { boundary };
+    let surf = Surface { boundary: held, map: HeightMap { origin: b.min, cell: 1.0, nx: 1, ny: 1, z: vec![BLOCKED] }, floor };
     let mut passes: Vec<Pass> = Vec::new();
-    // From the boundary inward: the boundary itself first (distance stepover/2 in), then each
-    // stepover.
     let mut last: Option<Vec2> = None;
-    for k in 0..=rings {
-        let level = stepover * 0.5 + k as f64 * stepover;
-        if level > max_d {
-            break;
+    for (level, i) in rings.order() {
+        let Some(loop_) = rings.levels.get(level).and_then(|l| l.get(i)) else { continue };
+        let oriented = super::orient_for(loop_, direction, true);
+        let oriented = match last {
+            Some(l) => super::start_near(&oriented, l),
+            None => oriented,
+        };
+        last = oriented.first().copied();
+        let mut pts2 = oriented.clone();
+        if let Some(f) = pts2.first().copied() {
+            pts2.push(f);
         }
-        for loop_ in dmap.contours(level) {
-            let oriented = super::orient_for(&loop_, direction, true);
-            let oriented = match last {
-                Some(l) => super::start_near(&oriented, l),
-                None => oriented,
-            };
-            last = oriented.first().copied();
-            let mut pts2 = oriented.clone();
-            if let Some(f) = pts2.first().copied() {
-                pts2.push(f);
-            }
-            for piece in drop_polyline(ctx, &surf, &vtool, &pts2, step, None) {
-                passes.push(Pass { points: piece, closed: false });
-            }
+        for piece in drop_polyline(ctx, &surf, &vtool, &pts2, step, None) {
+            passes.push(Pass { points: piece, closed: false });
         }
     }
     let lk = linker(op, ctx);
     let mut tp = Toolpath::new();
-    run_surface_passes(&lk, &mut tp, &passes, ctx, &surf, &vtool, stepover * 3.0)?;
+    // From ring to ring, and from one area to the next where it is close by, the tool stays on
+    // the surface.
+    run_surface_passes(&lk, &mut tp, &passes, ctx, &surf, &vtool, (stepover * 3.0).max(tool.diameter))?;
     lk.retract_clearance(&mut tp)?;
     let mut notice = Notice::default();
     notice.value("passes", passes.len());
-    notice.value("surface_depth_mm", r3(max_d));
+    notice.value("rings", rings.levels.len());
     Ok((tp, notice))
-}
-
-#[derive(PartialEq)]
-struct OrdF(f64);
-impl Eq for OrdF {}
-impl PartialOrd for OrdF {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for OrdF {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.total_cmp(&other.0)
-    }
 }
 
 fn pencil(op: &Operation, ctx: &Context, min_angle_deg: f64, passes_n: u32, stepover: f64) -> Result<(Toolpath, Notice)> {
