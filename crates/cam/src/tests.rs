@@ -827,6 +827,151 @@ fn parallel_finishing_climbs_a_step_without_cutting_into_it() {
     assert!(worst <= 0.03, "the ball cuts {worst} mm into the part");
 }
 
+/// True when no edge of the loops crosses another.
+fn loops_are_simple(set: &[polyline::Poly]) -> bool {
+    let segs: Vec<(usize, usize, usize, Vec2, Vec2)> =
+        set.iter().enumerate().flat_map(|(l, p)| (0..p.len()).map(move |i| (l, i, p.len(), p[i], p[(i + 1) % p.len()]))).collect();
+    for (x, a) in segs.iter().enumerate() {
+        for b in &segs[x + 1..] {
+            let near = a.0 == b.0 && (a.1 + 1 == b.1 || (a.1 == 0 && b.1 + 1 == b.2));
+            if !near && polyline::segments_intersect(a.3, a.4, b.3, b.4, 0.0).is_some() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn scallop_rings_on(
+    mesh: &DropMesh,
+    tool: &Tool,
+    boundary: &[polyline::Poly],
+    stepover: f64,
+    rule: crate::ops::scallop_rings::Rule,
+) -> Vec<Vec<polyline::Poly>> {
+    let eval = |p: Vec2| match mesh.drop(tool, &Frame::IDENTITY, p, -50.0) {
+        Some(c) => (Vec3::new(p.x, p.y, c.z), c.normal),
+        None => (Vec3::new(p.x, p.y, -50.0), Vec3::new(0.0, 0.0, 1.0)),
+    };
+    let grow = crate::ops::scallop_rings::Grow {
+        stepover,
+        spacing: stepover * 0.5,
+        radius: tool.radius(),
+        rule,
+        tolerance: 0.01,
+        eval: &eval,
+        edge: None,
+        reach: 0.0,
+    };
+    crate::ops::scallop_rings::rings(boundary, &grow).unwrap().levels
+}
+
+#[test]
+fn scallop_rings_on_a_sphere_are_evenly_spaced_circles() {
+    use crate::ops::scallop_rings::Rule;
+    // A ball of radius 2 on a sphere of radius 10 runs on a sphere of radius 12. Rings from a
+    // circle about the pole are circles of latitude.
+    let mesh = DropMesh::new(&sphere_mesh(Vec3::new(0.0, 0.0, 0.0), 10.0, 192));
+    let tool = ball(4.0);
+    let boundary = vec![polyline::circle(Vec2::new(0.0, 0.0), 8.0, 0.001)];
+    let so = 0.8;
+    // The distance rule: one stepover between the tool's positions. The cusp rule: the ridge a
+    // stepover leaves on a flat, which on this crown (the passes fan apart below the tool) is
+    // the tool positions sqrt(12/10) stepovers apart.
+    for (rule, want) in [(Rule::Distance, so), (Rule::Cusp, so * (12.0f64 / 10.0).sqrt())] {
+        let rings = scallop_rings_on(&mesh, &tool, &boundary, so, rule);
+        assert!(rings.len() >= 8, "{rule:?}: {} rings", rings.len());
+        let mut last: Option<f64> = None;
+        for ring in rings.iter().take(rings.len() - 3) {
+            assert_eq!(ring.len(), 1, "{rule:?}");
+            let radii: Vec<f64> = ring[0].iter().map(|p| p.len()).collect();
+            let (lo, hi) = radii.iter().fold((f64::INFINITY, 0.0f64), |(l, h), r| (l.min(*r), h.max(*r)));
+            assert!(hi - lo < 0.06, "{rule:?}: a ring is out of round by {}", hi - lo);
+            // Points on a ring sit evenly along it.
+            let gaps: Vec<f64> = (0..ring[0].len()).map(|i| ring[0][i].dist(ring[0][(i + 1) % ring[0].len()])).collect();
+            let (glo, ghi) = gaps.iter().fold((f64::INFINITY, 0.0f64), |(l, h), g| (l.min(*g), h.max(*g)));
+            assert!(ghi <= so * 0.5 + 1e-9 && glo > ghi * 0.9, "{rule:?}: gaps {glo}..{ghi}");
+            let r = (lo + hi) * 0.5;
+            if let Some(prev) = last {
+                // Chord between the tool positions at plan radii `prev` and `r` on the R = 12 sphere.
+                let chord = 2.0 * 12.0 * (((prev / 12.0).asin() - (r / 12.0).asin()) * 0.5).sin();
+                assert!((chord - want).abs() < want * 0.05, "{rule:?}: rings {chord} apart, want {want}");
+            }
+            last = Some(r);
+        }
+        assert!(rings.iter().all(|r| loops_are_simple(r)), "{rule:?}");
+    }
+}
+
+#[test]
+fn scallop_rings_meet_on_a_spine_and_split_at_a_neck_without_crossing() {
+    use crate::ops::scallop_rings::Rule;
+    let mesh = DropMesh::new(&box_mesh(Vec3::new(-40.0, -40.0, -5.0), Vec3::new(40.0, 40.0, 0.0)));
+    let tool = ball(4.0);
+    let so = 1.0;
+    // A long strip: the fronts from its two long sides meet on the centre line.
+    let strip = vec![rect(Vec2::new(-20.0, -5.2), Vec2::new(20.0, 5.2))];
+    for rule in [Rule::Distance, Rule::Cusp] {
+        let rings = scallop_rings_on(&mesh, &tool, &strip, so, rule);
+        assert!(rings.iter().all(|r| !r.is_empty() && loops_are_simple(r)), "{rule:?}");
+        // 0.5, 1.5 … 4.5 in from the edge, then the closing ring for the strip left between.
+        assert!((5..=7).contains(&rings.len()), "{rule:?}: {} rings", rings.len());
+        let all: Vec<polyline::Poly> = rings.iter().flatten().cloned().collect();
+        let grid = polyline::SegmentGrid::new(&all);
+        // No point of the strip is farther from a ring than the passes on a flat are apart.
+        let mut worst: f64 = 0.0;
+        for i in 0..=400 {
+            for j in 0..=20 {
+                let p = Vec2::new(-19.5 + 39.0 * i as f64 / 400.0, -4.7 + 9.4 * j as f64 / 20.0);
+                worst = worst.max(grid.distance(p));
+            }
+        }
+        assert!(worst <= so * 0.75, "{rule:?}: a point is {worst} mm from the nearest ring");
+        // Each ring lies inside the one before.
+        for w in rings.windows(2) {
+            assert!(w[1].iter().flatten().all(|p| polyline::set_contains(&w[0], *p) || polyline::distance_to_set(&w[0], *p) < 1e-6), "{rule:?}");
+        }
+    }
+    // Two discs joined by a neck: the ring pinches off in the neck and goes on as two.
+    let mut dumbbell: polyline::Poly = Vec::new();
+    for k in 0..=80 {
+        let a = (20.0 + 320.0 * k as f64 / 80.0).to_radians();
+        dumbbell.push(Vec2::new(-12.0, 0.0) + Vec2::from_angle(a) * 8.0);
+    }
+    for k in 0..=80 {
+        let a = (20.0 + 320.0 * k as f64 / 80.0).to_radians();
+        dumbbell.push(Vec2::new(12.0, 0.0) + Vec2::from_angle(a) * -8.0);
+    }
+    let dumbbell = polyline::normalize_set(&[dumbbell]);
+    let rings = scallop_rings_on(&mesh, &tool, &dumbbell, so, Rule::Distance);
+    assert_eq!(rings[0].len(), 1);
+    assert!(rings.iter().any(|r| r.len() == 2), "the ring never split: {:?}", rings.iter().map(Vec::len).collect::<Vec<_>>());
+    assert!(rings.iter().all(|r| loops_are_simple(r)));
+    assert!(rings.len() >= 7 && rings.len() <= 12, "{}", rings.len());
+}
+
+#[test]
+fn scallop_finishing_follows_a_sphere_ring_by_ring() {
+    let mesh = DropMesh::new(&sphere_mesh(Vec3::new(0.0, 0.0, 0.0), 10.0, 64));
+    let tool = ball(4.0);
+    let mut ctx = ctx_3d(&tool, &mesh, heights(12.0, 0.0));
+    ctx.geometry.loops = vec![polyline::circle(Vec2::new(0.0, 0.0), 8.0, 0.01)];
+    ctx.boundary = crate::boundary::Plan::fixed(crate::boundary::Source::Selection, crate::boundary::Containment::Center);
+    let o = op(OpKind::Scallop { stepover: 1.0, direction: crate::ops::Direction::Climb });
+    let (tp, notice) = generate(&o, &ctx).unwrap();
+    assert!(notice.values["rings"].as_u64().unwrap() >= 7, "{:?}", notice.values);
+    let mut cuts = 0;
+    for m in tp.moves.iter().filter(|m| m.kind == MoveKind::Cut) {
+        let d = Vec2::new(m.to.x, m.to.y).len();
+        assert!(d < 8.0, "{:?} is outside the boundary", m.to);
+        assert!(close(m.to.z, (144.0 - d * d).sqrt() - 2.0, 0.1), "{:?}", m.to);
+        cuts += 1;
+    }
+    assert!(cuts > 100);
+    // One plunge: every ring is reached from the last along the surface.
+    assert_eq!(tp.moves.iter().filter(|m| m.kind == MoveKind::Plunge).count(), 1);
+}
+
 #[test]
 fn waterline_contours_of_a_box_are_rectangles_offset_by_the_radius() {
     let mesh = DropMesh::new(&box_mesh(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 20.0, 10.0)));
