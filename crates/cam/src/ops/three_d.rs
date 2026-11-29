@@ -65,6 +65,11 @@ struct Surface {
     boundary: Vec<Poly>,
     map: HeightMap,
     floor: f64,
+    /// The slope of the CL surface per grid cell, smoothed over `slope_sigma` (built on first
+    /// use): one field that every slope-limited pass reads, so passes that split where the
+    /// slope crosses a limit all split on the same line.
+    slope: std::sync::OnceLock<HeightMap>,
+    slope_sigma: f64,
 }
 
 const BLOCKED: f64 = f64::INFINITY;
@@ -82,15 +87,97 @@ impl Surface {
             let border = i == 0 || j == 0 || i + 1 == nx || j + 1 == ny;
             if border || !polyline::set_contains(&boundary, p) { BLOCKED } else { z }
         });
-        Ok(Surface { boundary, map, floor })
+        // The slope is smoothed over a fifth of the tool radius: grid noise of a few tenths of a
+        // degree otherwise moves a slope limit's line by millimetres where the slope changes
+        // slowly, and passes on either side of the limit stop on different lines.
+        let slope_sigma = (ctx.tool.radius() * 0.2).max(map.cell * 2.0);
+        Ok(Surface { boundary, map, floor, slope: std::sync::OnceLock::new(), slope_sigma })
     }
 
-    /// Slope of the CL surface at `p`, degrees from horizontal.
+    /// Slope of the CL surface at `p`, degrees from horizontal: the smoothed slope field,
+    /// interpolated between cells.
     fn slope_deg(&self, p: Vec2) -> f64 {
-        let h = self.map.cell;
-        let zx = (self.finite_or_floor(p + Vec2::new(h, 0.0)) - self.finite_or_floor(p - Vec2::new(h, 0.0))) / (2.0 * h);
-        let zy = (self.finite_or_floor(p + Vec2::new(0.0, h)) - self.finite_or_floor(p - Vec2::new(0.0, h))) / (2.0 * h);
-        (zx * zx + zy * zy).sqrt().atan().to_degrees()
+        self.slope.get_or_init(|| self.slope_field()).sample(p)
+    }
+
+    /// The raw slope per cell (central differences; a blocked neighbour reads as the floor),
+    /// smoothed with a Gaussian of `slope_sigma` over the cells inside the boundary. Blocked
+    /// cells take the smoothed value of the cells around them, so interpolation near the
+    /// boundary stays finite.
+    fn slope_field(&self) -> HeightMap {
+        let m = &self.map;
+        let (nx, ny, h) = (m.nx, m.ny, m.cell);
+        let at = |i: usize, j: usize| m.get(i, j).filter(|z| z.is_finite()).unwrap_or(self.floor);
+        let mut raw = vec![f64::NAN; m.z.len()];
+        for j in 0..ny {
+            for i in 0..nx {
+                if !m.get(i, j).is_some_and(f64::is_finite) {
+                    continue;
+                }
+                let (il, ir) = (i.saturating_sub(1), (i + 1).min(nx - 1));
+                let (jd, ju) = (j.saturating_sub(1), (j + 1).min(ny - 1));
+                let zx = if ir > il { (at(ir, j) - at(il, j)) / ((ir - il) as f64 * h) } else { 0.0 };
+                let zy = if ju > jd { (at(i, ju) - at(i, jd)) / ((ju - jd) as f64 * h) } else { 0.0 };
+                raw[j * nx + i] = (zx * zx + zy * zy).sqrt().atan().to_degrees();
+            }
+        }
+        let sigma = (self.slope_sigma / h).max(0.5);
+        let reach = ((sigma * 3.0).ceil() as usize).clamp(1, 40);
+        let weights: Vec<f64> = (0..=reach).map(|k| (-((k * k) as f64) / (2.0 * sigma * sigma)).exp()).collect();
+        // Separable normalised convolution: value and weight blurred alike (along X here, then
+        // along Y below), then divided.
+        let blur_x = |src: &[f64]| -> Vec<(f64, f64)> {
+            let mut out = vec![(0.0, 0.0); src.len()];
+            for j in 0..ny {
+                for i in 0..nx {
+                    let (mut s, mut w) = (0.0, 0.0);
+                    for (k, wk) in weights.iter().enumerate() {
+                        for sign in [-1i64, 1] {
+                            if k == 0 && sign == 1 {
+                                continue;
+                            }
+                            let ii = i as i64 + sign * k as i64;
+                            if ii < 0 || ii >= nx as i64 {
+                                continue;
+                            }
+                            let v = src[j * nx + ii as usize];
+                            if v.is_finite() {
+                                s += v * wk;
+                                w += wk;
+                            }
+                        }
+                    }
+                    out[j * nx + i] = (s, w);
+                }
+            }
+            out
+        };
+        let first = blur_x(&raw);
+        // Second pass over the first pass's (sum, weight) pairs.
+        let mut z = vec![90.0; raw.len()];
+        for j in 0..ny {
+            for i in 0..nx {
+                let (mut s, mut w) = (0.0, 0.0);
+                for (k, wk) in weights.iter().enumerate() {
+                    for sign in [-1i64, 1] {
+                        if k == 0 && sign == 1 {
+                            continue;
+                        }
+                        let jj = j as i64 + sign * k as i64;
+                        if jj < 0 || jj >= ny as i64 {
+                            continue;
+                        }
+                        let (fs, fw) = first[jj as usize * nx + i];
+                        s += fs * wk;
+                        w += fw * wk;
+                    }
+                }
+                if w > 1e-12 {
+                    z[j * nx + i] = s / w;
+                }
+            }
+        }
+        HeightMap { origin: m.origin, cell: h, nx, ny, z }
     }
 
     /// `p` lies in a grid cell with a blocked corner: the waterlines read blocked cells as the
@@ -104,11 +191,6 @@ impl Surface {
         }
         let (i, j) = (fi as usize, fj as usize);
         [(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)].iter().any(|&(a, b)| m.get(a, b).is_none_or(|z| !z.is_finite()))
-    }
-
-    fn finite_or_floor(&self, p: Vec2) -> f64 {
-        let z = self.map.sample_max(p);
-        if z.is_finite() { z } else { self.floor }
     }
 
     /// The region where the tool may sit at height `z` without touching the surface: loops of
@@ -195,23 +277,63 @@ impl Surface {
     }
 }
 
-/// Splits a polyline into pieces where `keep` holds.
-fn split_where(points: &[Vec3], keep: impl Fn(&Vec3) -> bool) -> Vec<Vec<Vec3>> {
+/// Splits a polyline into pieces where `keep` holds and `margin` is not negative. Where only the
+/// margin changes sign between two points, the piece ends (or starts) exactly where it crosses
+/// zero on the straight move between them, so two pass sets split by opposite margins (a slope
+/// limit seen from either side) end on the same line.
+fn split_where(points: &[Vec3], keep: impl Fn(&Vec3) -> bool, margin: impl Fn(Vec2) -> f64) -> Vec<Vec<Vec3>> {
+    let xy = |p: &Vec3| Vec2::new(p.x, p.y);
+    let lerp = |a: &Vec3, b: &Vec3, t: f64| Vec3::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t);
+    let crossing = |a: &Vec3, b: &Vec3| {
+        // a's margin and b's have opposite signs: bisect the move to where it is zero.
+        let (mut lo, mut hi) = (0.0, 1.0);
+        let inside_a = margin(xy(a)) >= 0.0;
+        for _ in 0..30 {
+            let mid = (lo + hi) * 0.5;
+            if (margin(xy(&lerp(a, b, mid))) >= 0.0) == inside_a {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lerp(a, b, if inside_a { lo } else { hi })
+    };
     let mut out = Vec::new();
     let mut cur: Vec<Vec3> = Vec::new();
+    let mut prev: Option<(&Vec3, bool, bool)> = None;
     for p in points {
-        if keep(p) {
+        let (k, m) = (keep(p), margin(xy(p)) >= 0.0);
+        if let Some((a, ka, ma)) = prev
+            && ka
+            && k
+            && ma != m
+        {
+            if m {
+                cur.clear();
+            }
+            cur.push(crossing(a, p));
+        }
+        if k && m {
             cur.push(*p);
         } else if cur.len() >= 2 {
             out.push(std::mem::take(&mut cur));
         } else {
             cur.clear();
         }
+        prev = Some((p, k, m));
     }
     if cur.len() >= 2 {
         out.push(cur);
     }
     out
+}
+
+/// The margin of a slope limit at `p`: not negative where the slope is within `[lo, hi]`.
+fn slope_margin(surf: &Surface, slope: Option<(f64, f64)>, p: Vec2) -> f64 {
+    slope.map_or(1.0, |(lo, hi)| {
+        let s = surf.slope_deg(p);
+        (s - lo).min(hi - s)
+    })
 }
 
 /// How a Z level is cleared: contour-parallel rings at the stepover, or adaptively at the
@@ -425,13 +547,7 @@ fn drop_polyline(ctx: &Context, surf: &Surface, tool: &crate::tool::Tool, pts: &
         refine_span(&drop_at, a, b, ctx.tolerance, 16, &mut dropped);
     }
     let in_bounds = |p: &Vec3| polyline::set_contains(&surf.boundary, Vec2::new(p.x, p.y));
-    let in_slope = |p: &Vec3| {
-        slope.is_none_or(|(lo, hi)| {
-            let s = surf.slope_deg(Vec2::new(p.x, p.y));
-            s >= lo - 1e-9 && s <= hi + 1e-9
-        })
-    };
-    split_where(&dropped, |p| in_bounds(p) && in_slope(p)).into_iter().map(|piece| simplify3(&piece, ctx.tolerance)).collect()
+    split_where(&dropped, in_bounds, |p| slope_margin(surf, slope, p)).into_iter().map(|piece| simplify3(&piece, ctx.tolerance)).collect()
 }
 
 /// Appends the tool's path from `a` to `b` (both on it) to `out`, `b` included: the straight
@@ -709,15 +825,8 @@ fn waterline(
             if let Some(first) = pts.first().copied() {
                 pts.push(first);
             }
-            let keep = |p: &Vec3| {
-                polyline::set_contains(&surf.boundary, Vec2::new(p.x, p.y))
-                    && !surf.near_blocked(Vec2::new(p.x, p.y))
-                    && slope_opt.is_none_or(|(lo, hi)| {
-                        let s = surf.slope_deg(Vec2::new(p.x, p.y));
-                        s >= lo && s <= hi
-                    })
-            };
-            let pieces = split_where(&pts, keep);
+            let keep = |p: &Vec3| polyline::set_contains(&surf.boundary, Vec2::new(p.x, p.y)) && !surf.near_blocked(Vec2::new(p.x, p.y));
+            let pieces = split_where(&pts, keep, |p| slope_margin(surf, slope_opt, p));
             let whole = pieces.len() == 1 && pieces[0].len() == pts.len();
             for piece in pieces {
                 let simplified = simplify3(&piece, ctx.tolerance);
@@ -1121,7 +1230,8 @@ fn project(op: &Operation, ctx: &Context) -> Result<(Toolpath, Notice)> {
     let b = polyline::bounds_of(&outline).inflated(ctx.tool.radius());
     let floor = ctx.heights.bottom.min(ctx.model_z().0) - 1.0;
     let map = HeightMap::new(b, ctx.cell_for(&b), floor)?;
-    let surf = Surface { boundary: vec![polyline::rect(b.min, b.max)], map, floor };
+    let slope_sigma = (ctx.tool.radius() * 0.2).max(map.cell * 2.0);
+    let surf = Surface { boundary: vec![polyline::rect(b.min, b.max)], map, floor, slope: std::sync::OnceLock::new(), slope_sigma };
     let step = sample_step(ctx);
     let mut passes: Vec<Pass> = Vec::new();
     for l in &ctx.geometry.loops {
