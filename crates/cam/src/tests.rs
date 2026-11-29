@@ -380,6 +380,102 @@ fn ctx_3d<'a>(tool: &'a Tool, mesh: &'a DropMesh, h: ResolvedHeights) -> Context
     }
 }
 
+/// A finely faceted height field `z = f(x, y)` over a rectangle, `n` facets along each side.
+fn height_mesh(lo: Vec2, hi: Vec2, nx: usize, ny: usize, f: impl Fn(f64, f64) -> f64) -> Mesh {
+    let mut pos = Vec::new();
+    let mut tris = Vec::new();
+    for j in 0..=ny {
+        for i in 0..=nx {
+            let (x, y) = (lo.x + (hi.x - lo.x) * i as f64 / nx as f64, lo.y + (hi.y - lo.y) * j as f64 / ny as f64);
+            pos.push(Vec3::new(x, y, f(x, y)));
+        }
+    }
+    let idx = |i: usize, j: usize| (j * (nx + 1) + i) as u32;
+    for j in 0..ny {
+        for i in 0..nx {
+            tris.push([idx(i, j), idx(i + 1, j), idx(i + 1, j + 1)]);
+            tris.push([idx(i, j), idx(i + 1, j + 1), idx(i, j + 1)]);
+        }
+    }
+    Mesh { positions: pos, normals: Vec::new(), triangles: tris, ..Default::default() }
+}
+
+/// A saddle `z = k x y` over a square, finely faceted: its slope grows with the distance from
+/// the middle and its level lines cross the circles of equal slope.
+fn saddle_mesh(half: f64, k: f64, n: usize) -> Mesh {
+    height_mesh(Vec2::new(-half, -half), Vec2::new(half, half), n, n, |x, y| k * x * y)
+}
+
+/// The runs of cutting moves of a toolpath, each with the point it starts from.
+fn cutting_runs(tp: &Toolpath) -> Vec<Vec<Vec3>> {
+    let mut runs: Vec<Vec<Vec3>> = Vec::new();
+    let mut cur: Vec<Vec3> = Vec::new();
+    let mut at: Option<Vec3> = None;
+    for m in &tp.moves {
+        if m.kind == MoveKind::Cut {
+            if cur.is_empty()
+                && let Some(a) = at
+            {
+                cur.push(a);
+            }
+            cur.push(m.to);
+        } else if cur.len() >= 2 {
+            runs.push(std::mem::take(&mut cur));
+        } else {
+            cur.clear();
+        }
+        at = Some(m.to);
+    }
+    if cur.len() >= 2 {
+        runs.push(cur);
+    }
+    runs
+}
+
+#[test]
+fn steep_and_shallow_passes_end_on_the_same_slope_line() {
+    // On a saddle the 40 degree line is (nearly) a circle that both the raster rows and the
+    // level lines cross. Every pass that stops there stops where the slope is 40 degrees: on
+    // one shared line, not each at its last sample (up to a sample spacing, over a degree of
+    // slope here, off it: the two sets of ends then left a ridge between them).
+    let mesh = DropMesh::new(&saddle_mesh(25.0, 0.05, 100));
+    let tool = ball(10.0);
+    let mut ctx = ctx_3d(&tool, &mesh, heights(32.0, -32.0));
+    ctx.tolerance = 0.05;
+    let o = op(OpKind::SteepShallow { threshold_deg: 40.0, steep_stepdown: 1.0, shallow_stepover: 1.0, angle_deg: 0.0, steep_first: true });
+    let (tp, _) = generate(&o, &ctx).unwrap();
+    let cl = |p: Vec2| ctx.drop(&tool, p, -100.0).map_or(-100.0, |c| c.z);
+    let slope = |p: Vec2| {
+        let h = 0.25;
+        let zx = (cl(p + Vec2::new(h, 0.0)) - cl(p - Vec2::new(h, 0.0))) / (2.0 * h);
+        let zy = (cl(p + Vec2::new(0.0, h)) - cl(p - Vec2::new(0.0, h))) / (2.0 * h);
+        zx.hypot(zy).atan().to_degrees()
+    };
+    let (mut steep_ends, mut shallow_ends, mut worst) = (0, 0, 0.0f64);
+    for run in cutting_runs(&tp) {
+        let level = run.iter().all(|p| (p.z - run[0].z).abs() < 1e-9);
+        for end in [run[0], run[run.len() - 1]] {
+            let e = Vec2::new(end.x, end.y);
+            // Ends inside the saddle, away from its rim, and near the limit: the seam.
+            if e.len() > 19.0 {
+                continue;
+            }
+            let s = slope(e);
+            if (s - 40.0).abs() > 4.0 {
+                continue;
+            }
+            if level {
+                steep_ends += 1;
+            } else {
+                shallow_ends += 1;
+            }
+            worst = worst.max((s - 40.0).abs());
+        }
+    }
+    assert!(steep_ends > 10 && shallow_ends > 10, "{steep_ends} steep, {shallow_ends} shallow ends at the seam");
+    assert!(worst < 0.5, "a pass ends {worst:.2} degrees off the 40 degree line");
+}
+
 #[test]
 fn parallel_finishing_follows_a_sphere() {
     let mesh = DropMesh::new(&sphere_mesh(Vec3::new(0.0, 0.0, 0.0), 10.0, 64));
