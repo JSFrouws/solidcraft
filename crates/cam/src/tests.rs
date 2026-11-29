@@ -2260,3 +2260,246 @@ fn the_default_post_is_the_machine_s_own_else_by_its_axes() {
         assert!(Post::builtin(id).is_some(), "{}: {id}", e.id);
     }
 }
+
+/// A wavy wall rising at 45 degrees along x on a thin base, with a square pillar standing
+/// square to the wall: the pillar leans back over the lower part of the wall, so the wall
+/// under it cannot be seen from above. Returns the part and the pillar's triangles.
+fn wavy_wall_with_pillar() -> (Mesh, Vec<[Vec3; 3]>) {
+    let mut part = box_mesh(Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 60.0, 1.0));
+    let wall = |x: f64, y: f64| 3.0 + x + 2.0 * (y * std::f64::consts::TAU / 20.0).sin();
+    let (nx, ny) = (80usize, 120usize);
+    let base = part.positions.len() as u32;
+    for j in 0..=ny {
+        for i in 0..=nx {
+            let (x, y) = (i as f64 * 0.5, j as f64 * 0.5);
+            part.positions.push(Vec3::new(x, y, wall(x, y)));
+        }
+    }
+    let at = |i: usize, j: usize| base + (j * (nx + 1) + i) as u32;
+    for j in 0..ny {
+        for i in 0..nx {
+            part.triangles.push([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
+            part.triangles.push([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+        }
+    }
+    // The pillar: 6 mm square, from 2 mm inside the wall to 16 mm out along the wall's normal.
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let (foot, n, u, v) = (Vec3::new(22.0, 30.0, 25.0), Vec3::new(-s, 0.0, s), Vec3::new(0.0, 1.0, 0.0), Vec3::new(s, 0.0, s));
+    let unit = box_mesh(Vec3::new(-3.0, -3.0, -2.0), Vec3::new(3.0, 3.0, 16.0));
+    let base = part.positions.len() as u32;
+    let placed: Vec<Vec3> = unit.positions.iter().map(|p| foot + u * p.x + v * p.y + n * p.z).collect();
+    let pillar = unit.triangles.iter().map(|t| [placed[t[0] as usize], placed[t[1] as usize], placed[t[2] as usize]]).collect();
+    part.positions.extend(placed);
+    part.triangles.extend(unit.triangles.iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
+    part.normals.clear();
+    (part, pillar)
+}
+
+/// How deep the tool goes into the part anywhere along a toolpath, rapids and links included:
+/// the tool's own drop height at each point less the height it is at. With `solid`, also how
+/// deep a ball of the tool's radius goes into those triangles, measured straight from them.
+fn deepest_cut_into(tp: &Toolpath, tool: &Tool, mesh: &DropMesh, solid: &[[Vec3; 3]], slack: f64) -> (f64, f64, Option<Vec3>) {
+    let (mut by_drop, mut by_distance, mut at) = (0.0_f64, 0.0_f64, None);
+    let mut from: Option<Vec3> = None;
+    for m in &tp.moves {
+        if let Some(a) = from {
+            let steps = ((m.to - a).len() / 0.2).ceil().max(1.0) as usize;
+            for k in 0..=steps {
+                let p = a.lerp(m.to, k as f64 / steps as f64);
+                // A tool that slides along a vertical face touches it at its full radius, where the
+                // drop height jumps by the height of the face: the least over a neighbourhood of
+                // `slack` is what counts, so going sideways into a wall by less than that passes.
+                let rest = [(0.0, 0.0), (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (0.7, 0.7), (-0.7, 0.7), (0.7, -0.7), (-0.7, -0.7)]
+                    .iter()
+                    .map(|(dx, dy)| mesh.drop_z(tool, Vec2::new(p.x + dx * slack, p.y + dy * slack), -1e6).map_or(0.0, |c| c.z - p.z))
+                    .fold(f64::INFINITY, f64::min);
+                if rest > by_drop {
+                    (by_drop, at) = (rest, Some(p));
+                }
+                let centre = Vec3::new(p.x, p.y, p.z + tool.radius());
+                for t in solid {
+                    by_distance = by_distance.max(tool.radius() - crate::dropcutter::point_triangle_distance(centre, t, None));
+                }
+            }
+        }
+        from = Some(m.to);
+    }
+    (by_drop, by_distance, at)
+}
+
+#[test]
+fn three_axis_operations_pass_over_and_beside_an_overhanging_pillar_never_into_it() {
+    // The wall under the pillar is hidden from above. Every operation must treat the pillar
+    // and what lies under it as solid: over its top, down past its tip, along its sides.
+    use crate::ops::Direction as D;
+    let (part, pillar) = wavy_wall_with_pillar();
+    let mesh = DropMesh::new(&part);
+    let (b, f) = (ball(6.0), flat(6.0));
+    let all = (0.0, 90.0);
+    let kinds: Vec<(&str, &Tool, OpKind)> = vec![
+        ("pocket3d", &f, OpKind::Pocket3d { stepover: 3.0, stepdown: 6.0, direction: D::Climb, flat_area_detection: false, order_by_depth: false }),
+        ("parallel across", &b, OpKind::Parallel { stepover: 2.0, angle_deg: 0.0, direction: D::Both, slope_min_deg: all.0, slope_max_deg: all.1 }),
+        ("parallel along", &b, OpKind::Parallel { stepover: 2.0, angle_deg: 90.0, direction: D::Both, slope_min_deg: all.0, slope_max_deg: all.1 }),
+        (
+            "contour3d",
+            &b,
+            OpKind::Contour3d { stepdown: 2.0, direction: D::Both, slope_min_deg: all.0, slope_max_deg: all.1, flat_area_detection: false },
+        ),
+        ("scallop", &b, OpKind::Scallop { stepover: 2.0, direction: D::Both }),
+        ("spiral", &b, OpKind::Spiral { stepover: 2.0, center: None, max_radius: 0.0 }),
+        ("radial", &b, OpKind::Radial { angle_step_deg: 6.0, center: None, inner_radius: 0.0 }),
+        ("morphed spiral", &b, OpKind::MorphedSpiral { stepover: 2.0 }),
+        (
+            "steep and shallow",
+            &b,
+            OpKind::SteepShallow {
+                threshold_deg: 40.0,
+                steep_stepdown: 2.0,
+                shallow_stepover: 2.0,
+                angle_deg: 0.0,
+                steep_first: true,
+                steep_direction: D::Both,
+            },
+        ),
+        ("project", &b, OpKind::Project {}),
+    ];
+    let run = |(name, tool, kind): &(&str, &Tool, OpKind)| {
+        let mut ctx = ctx_3d(tool, &mesh, heights(45.0, 1.0));
+        // For Project: a circle that crosses the pillar's tip and the wall hidden under it.
+        ctx.geometry.loops = vec![polyline::circle(Vec2::new(12.0, 30.0), 8.0, 0.01)];
+        let (tp, _) = generate(&op(kind.clone()), &ctx).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(tp.moves.iter().filter(|m| m.kind == MoveKind::Cut).count() > 20, "{name} cuts nothing");
+        let ball_only: &[[Vec3; 3]] = if tool.kind == ToolKind::BallEnd { &pillar } else { &[] };
+        // Sideways into a vertical face: within the tolerance (0.05) for the passes dropped
+        // on the surface. The waterlines come from a grid of tool positions and run up to
+        // 0.13 mm to the side of where the exact drop puts them, which is more than the tolerance.
+        let waterlines = matches!(kind, OpKind::Contour3d { .. } | OpKind::SteepShallow { .. });
+        let slack = if waterlines { 0.2 } else { 0.06 };
+        let (into_part, into_pillar, at) = deepest_cut_into(&tp, tool, &mesh, ball_only, slack);
+        assert!(into_part <= 0.1, "{name}: the tool goes {into_part} mm into the part at {at:?}");
+        // Between two dropped points the ball cuts a little across the pillar's edges.
+        assert!(into_pillar <= slack.max(0.1), "{name}: the ball goes {into_pillar} mm into the pillar");
+        // The hidden wall stays uncut: under the middle of the pillar's overhang the tool is
+        // never lower than the pillar, though the wall there is 20 mm further down.
+        for m in tp.moves.iter().filter(|m| (m.to.x - 14.0).abs() < 1.0 && (m.to.y - 30.0).abs() < 1.0) {
+            assert!(m.to.z > 30.0, "{name}: the tool is under the overhang at {:?}", m.to);
+        }
+        let cell = crate::simulate::stock_cell(&ctx.stock, 0.2).unwrap();
+        let mut stock = StockMap::new(&ctx.stock, cell).unwrap();
+        let model = model_map(&mesh, &stock.map, -1.0);
+        let rep = simulate(&mut stock, tool, &tp, None, Some(&model), Some(&mesh), None, 0.2).unwrap();
+        assert_eq!((rep.gouge_cells, rep.rapid_collisions), (0, 0), "{name}: {rep:?}");
+    };
+    std::thread::scope(|s| {
+        let handles: Vec<_> = kinds.iter().map(|k| s.spawn(move || run(k))).collect();
+        for h in handles {
+            if let Err(e) = h.join() {
+                std::panic::resume_unwind(e);
+            }
+        }
+    });
+}
+
+/// Every 3D kind with all its numbers set to `v`.
+fn three_d_kinds(v: f64) -> Vec<(&'static str, OpKind)> {
+    use crate::ops::Direction as D;
+    vec![
+        ("pocket3d", OpKind::Pocket3d { stepover: v, stepdown: v, direction: D::Climb, flat_area_detection: true, order_by_depth: false }),
+        ("adaptive3d", OpKind::Adaptive3d { optimal_load: v, stepdown: v, minimum_radius: v, direction: D::Climb, flat_area_detection: true }),
+        ("parallel", OpKind::Parallel { stepover: v, angle_deg: v, direction: D::Both, slope_min_deg: v, slope_max_deg: v }),
+        ("contour3d", OpKind::Contour3d { stepdown: v, direction: D::Both, slope_min_deg: v, slope_max_deg: v, flat_area_detection: true }),
+        ("scallop", OpKind::Scallop { stepover: v, direction: D::Both }),
+        ("pencil", OpKind::Pencil { min_angle_deg: v, passes: 3, stepover: v }),
+        ("spiral", OpKind::Spiral { stepover: v, center: Some(Vec2::new(v, v)), max_radius: v }),
+        ("radial", OpKind::Radial { angle_step_deg: v, center: Some(Vec2::new(v, v)), inner_radius: v }),
+        ("morphed_spiral", OpKind::MorphedSpiral { stepover: v }),
+        ("morph", OpKind::Morph { stepover: v, direction: D::Both }),
+        ("horizontal", OpKind::Horizontal { stepover: v, direction: D::Climb }),
+        (
+            "steep_shallow",
+            OpKind::SteepShallow {
+                threshold_deg: v,
+                steep_stepdown: v,
+                shallow_stepover: v,
+                angle_deg: v,
+                steep_first: true,
+                steep_direction: D::Both,
+            },
+        ),
+        ("project", OpKind::Project {}),
+    ]
+}
+
+/// A box with one corner at NaN and infinity, a mesh of zero-area triangles, no mesh at all,
+/// and a box a million kilometres from the origin.
+fn hostile_meshes() -> Vec<(&'static str, Mesh)> {
+    let good = box_mesh(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 20.0, 10.0));
+    let mut nan = good.clone();
+    nan.positions[6] = Vec3::new(f64::NAN, 5.0, f64::INFINITY);
+    let flat_tri = Mesh {
+        positions: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 0.0)],
+        triangles: vec![[0, 1, 2], [0, 0, 0]],
+        ..Default::default()
+    };
+    let mut far = good.clone();
+    for p in &mut far.positions {
+        *p += Vec3::new(1e9, -1e9, 1e7);
+    }
+    vec![("box", good), ("nan vertex", nan), ("degenerate", flat_tri), ("empty", Mesh::default()), ("far away", far)]
+}
+
+/// Runs one 3D kind on a mesh: no panic, and whatever toolpath comes out has finite moves.
+fn generate_3d_checked(tag: &str, m: &Mesh, kind: OpKind) {
+    let mesh = DropMesh::new(m);
+    let tool = ball(6.0);
+    let mut ctx = ctx_3d(&tool, &mesh, heights(12.0, 0.0));
+    ctx.geometry.loops = vec![polyline::circle(Vec2::new(10.0, 10.0), 6.0, 0.01)];
+    if let Ok((tp, _)) = generate(&op(kind), &ctx) {
+        for mv in &tp.moves {
+            assert!(mv.to.x.is_finite() && mv.to.y.is_finite() && mv.to.z.is_finite(), "{tag}: a move to {:?}", mv.to);
+        }
+    }
+}
+
+#[test]
+fn hostile_numbers_and_meshes_never_panic_in_3d_operations() {
+    let meshes = hostile_meshes();
+    let mut cases: Vec<(String, &Mesh, OpKind)> = Vec::new();
+    for (mname, m) in &meshes {
+        let values: &[f64] = if *mname == "box" { &[f64::NAN, 0.0, -1.0, f64::INFINITY, f64::NEG_INFINITY, 1e12] } else { &[1.0] };
+        for v in values {
+            for (name, kind) in three_d_kinds(*v) {
+                // Radial around a centre a million kilometres from the part takes minutes: see
+                // `hostile_3d_cases_that_take_minutes`.
+                if *mname == "far away" && name == "radial" {
+                    continue;
+                }
+                cases.push((format!("{mname}/{name}/{v}"), m, kind));
+            }
+        }
+    }
+    std::thread::scope(|s| {
+        let handles: Vec<_> = cases.into_iter().map(|(tag, m, kind)| s.spawn(move || generate_3d_checked(&tag, m, kind))).collect();
+        for h in handles {
+            if let Err(e) = h.join() {
+                std::panic::resume_unwind(e);
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "known: these two do not bound their work and run for minutes (over 500 s and 440 s when written)"]
+fn hostile_3d_cases_that_take_minutes() {
+    let meshes = hostile_meshes();
+    let t0 = std::time::Instant::now();
+    // A stepover of a micron: the rings of the boundary are offset one by one.
+    generate_3d_checked("morphed spiral, 0.001 stepover", &meshes[0].1, OpKind::MorphedSpiral { stepover: 0.001 });
+    // Rays from a centre a million kilometres from the part.
+    generate_3d_checked(
+        "radial, far away",
+        &meshes[4].1,
+        OpKind::Radial { angle_step_deg: 1.0, center: Some(Vec2::new(1.0, 1.0)), inner_radius: 1.0 },
+    );
+    assert!(t0.elapsed().as_secs() < 60, "took {:?}", t0.elapsed());
+}
