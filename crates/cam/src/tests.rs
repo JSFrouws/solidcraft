@@ -423,22 +423,37 @@ fn roughing_never_cuts_deeper_than_the_stepdown() {
     // across a quarter of the tool or more (`over_depth`). On these terrains, levels whose
     // rings lost part of the region left it for the level below, which then cut 5 to 9 mm deep
     // at once; on two of them the polygon offset cannot be made to hold at all and the grid
-    // shrink takes over.
+    // shrink takes over. Adaptive clearing, on its own terrains: rounding a level's region
+    // dropped its thin parts (the strip between the part and the boundary, the neck between
+    // two hills), so a link at the bottom level clipped the stock left standing there; and on
+    // terrain 6 it lost two hills' islands at one level, plunged 12 mm into the stock between
+    // them and cut both hills down to that level. Nor may the program cut into the part.
     use crate::simulate::over_depth;
     let tool = flat(8.0);
-    for seed in [0u64, 4, 7, 24] {
+    let pocket = OpKind::Pocket3d { stepover: 3.2, stepdown: 3.0, direction: Default::default(), flat_area_detection: false, order_by_depth: false };
+    let adaptive =
+        OpKind::Adaptive3d { optimal_load: 1.5, stepdown: 3.0, minimum_radius: 0.0, direction: Default::default(), flat_area_detection: true };
+    let cases = [0u64, 4, 7, 24].map(|s| (s, &pocket)).into_iter().chain([0u64, 3, 6, 17].map(|s| (s, &adaptive)));
+    for (seed, kind) in cases {
         let (mesh, tol) = bumpy_terrain(seed);
         let mut ctx = ctx_3d(&tool, &mesh, heights(mesh.bounds.max.z + 2.0, mesh.bounds.min.z));
         ctx.tolerance = tol;
-        let o =
-            op(OpKind::Pocket3d { stepover: 3.2, stepdown: 3.0, direction: Default::default(), flat_area_detection: false, order_by_depth: false });
-        let (tp, _) = generate(&o, &ctx).unwrap_or_else(|e| panic!("terrain {seed}: roughing failed: {e}"));
+        let o = op(kind.clone());
+        let name = o.kind.type_name();
+        let (tp, _) = generate(&o, &ctx).unwrap_or_else(|e| panic!("terrain {seed}: {name} failed: {e}"));
         let stock = StockMap::new(&ctx.stock, 0.25).unwrap();
+        let model = model_map(&mesh, &stock.map, mesh.bounds.min.z - 1.0);
+        let rep = simulate(&mut stock.clone(), &tool, &tp, None, Some(&model), Some(&mesh), None, 0.05).unwrap();
+        assert_eq!(
+            rep.gouge_cells, 0,
+            "terrain {seed}, {name}: the program cuts into the part, {:.2} mm deep at {:?}",
+            rep.gouge_max_mm, rep.gouge_at
+        );
         let ops = [SimOperation { id: 1, name: "rough".into(), tool: tool.clone(), toolpath: std::sync::Arc::new(tp) }];
         let found = over_depth(&stock, &ops, &[Some(3.0)], 1.1, 0.25);
         if let Some(f) = found.iter().max_by(|a, b| a.depth.total_cmp(&b.depth)) {
             panic!(
-                "terrain {seed}: {} moves cut deeper than 3.3 mm; move {} to ({:.1}, {:.1}, {:.1}) cuts {:.2} mm deep, {:.1} mm into the tool",
+                "terrain {seed}, {name}: {} moves cut deeper than 3.3 mm; move {} to ({:.1}, {:.1}, {:.1}) cuts {:.2} mm deep, {:.1} mm into the tool",
                 found.len(),
                 f.move_index,
                 f.to.x,
@@ -449,6 +464,63 @@ fn roughing_never_cuts_deeper_than_the_stepdown() {
             );
         }
     }
+}
+
+#[test]
+fn links_and_entries_lift_and_ramp_over_uncut_stock() {
+    // A 40 × 20 × 15 block, an 8 mm flat at a 3 mm stepdown. A slot along y = 5 is taken down
+    // to z = -8 in three steps; then a stay-down link at z = -8 crosses to y = 15, where the
+    // block still stands 8 mm above the level, and a pass runs along it. Elsewhere, an entry
+    // plunges straight from above the block to z = -10 before a pass along y = 15 further on.
+    // The link must lift over the block and both entries must ramp: replayed, none of the
+    // links, plunges or ramps cuts deeper than 3.3 mm (only the passes themselves, which take
+    // the full depth here, may).
+    use crate::linking::{Linker, Linking, guard_links_and_entries};
+    use crate::simulate::over_depth;
+    let tool = flat(8.0);
+    let shape = StockShape::Box { min: Vec3::new(0.0, 0.0, -15.0), max: Vec3::new(40.0, 20.0, 0.0) };
+    let mut tp = Toolpath::new();
+    tp.rapid(Vec3::new(-6.0, 5.0, 5.0)).unwrap();
+    for z in [-3.0, -6.0, -8.0] {
+        tp.push(crate::toolpath::Move::new(MoveKind::Plunge, Vec3::new(-6.0, 5.0, z), 300.0)).unwrap();
+        tp.cut(Vec3::new(20.0, 5.0, z), 1000.0).unwrap();
+        if z > -8.0 {
+            tp.rapid(Vec3::new(20.0, 5.0, 5.0)).unwrap();
+            tp.rapid(Vec3::new(-6.0, 5.0, 5.0)).unwrap();
+        }
+    }
+    tp.push(crate::toolpath::Move::new(MoveKind::Link, Vec3::new(20.0, 15.0, -8.0), 1000.0)).unwrap();
+    tp.cut(Vec3::new(10.0, 15.0, -8.0), 1000.0).unwrap();
+    tp.rapid(Vec3::new(10.0, 15.0, 5.0)).unwrap();
+    tp.rapid(Vec3::new(30.0, 15.0, 5.0)).unwrap();
+    tp.push(crate::toolpath::Move::new(MoveKind::Plunge, Vec3::new(30.0, 15.0, -10.0), 300.0)).unwrap();
+    tp.cut(Vec3::new(30.0, 5.0, -10.0), 1000.0).unwrap();
+    tp.rapid(Vec3::new(30.0, 5.0, 5.0)).unwrap();
+    let lk = Linker { tool: &tool, heights: heights(0.0, -15.0), linking: Linking::default(), tolerance: 0.01 };
+    let replay = |tp: &Toolpath| {
+        let ops = [SimOperation { id: 1, name: "rough".into(), tool: tool.clone(), toolpath: std::sync::Arc::new(tp.clone()) }];
+        let found = over_depth(&StockMap::new(&shape, 0.25).unwrap(), &ops, &[Some(3.0)], 1.1, 0.0);
+        found.iter().map(|f| tp.moves[f.move_index].kind).filter(|k| *k != MoveKind::Cut).collect::<Vec<_>>()
+    };
+    assert_eq!(replay(&tp), vec![MoveKind::Link, MoveKind::Plunge], "the unguarded program bites");
+    let mut stock = StockMap::new(&shape, 0.5).unwrap();
+    let g = guard_links_and_entries(&mut tp, &lk, &mut stock, 3.0).unwrap();
+    assert_eq!((g.links_lifted, g.entries_ramped, g.entries_plunged), (1, 2, 0), "{g:?}");
+    assert_eq!(replay(&tp), vec![], "links and entries keep to the stepdown");
+    // The level's first entries, 3 mm each, stay plunges; the passes are where they were.
+    assert_eq!(tp.moves.iter().filter(|m| m.kind == MoveKind::Plunge && m.to.y == 5.0 && m.to.x == -6.0).count(), 3);
+    let ends: Vec<Vec3> = tp.moves.iter().filter(|m| m.kind == MoveKind::Cut).map(|m| m.to).collect();
+    assert_eq!(ends.len(), 5);
+    assert!(ends.contains(&Vec3::new(10.0, 15.0, -8.0)) && ends.contains(&Vec3::new(30.0, 5.0, -10.0)));
+    // With plunging chosen, the entries stay plunges and say so.
+    let plunge = Linking { ramp: crate::linking::Ramp::Plunge, ..Default::default() };
+    let lk = Linker { linking: plunge, ..lk };
+    let mut tp2 = Toolpath::new();
+    tp2.rapid(Vec3::new(30.0, 15.0, 5.0)).unwrap();
+    tp2.push(crate::toolpath::Move::new(MoveKind::Plunge, Vec3::new(30.0, 15.0, -10.0), 300.0)).unwrap();
+    tp2.cut(Vec3::new(30.0, 5.0, -10.0), 1000.0).unwrap();
+    let g = guard_links_and_entries(&mut tp2, &lk, &mut StockMap::new(&shape, 0.5).unwrap(), 3.0).unwrap();
+    assert_eq!((g.entries_ramped, g.entries_plunged), (0, 1));
 }
 
 #[test]

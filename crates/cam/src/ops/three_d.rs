@@ -249,7 +249,7 @@ fn pocket3d(
     let mut trochoids = 0usize;
     let mut level = |tp: &mut Toolpath, lk: &Linker, region: &[Poly], z: f64, from_z: f64| -> Result<usize> {
         if adaptive {
-            let smoothed = round_corners(region, min_r, ctx.tolerance)?;
+            let smoothed = round_corners(region, min_r, stepover, ctx.tolerance)?;
             let (r, t) = adaptive_level(tp, lk, region, &smoothed, z, stepover, direction, from_z, ctx.tolerance)?;
             trochoids += t;
             Ok(r)
@@ -339,6 +339,30 @@ fn pocket3d(
             from_z = *z;
         }
     }
+    if adaptive {
+        // The rings keep to the load, but a stay-down link or an entry can still meet stock
+        // that an earlier level or area left standing: check them against the stock as the
+        // moves before them leave it.
+        let mut stock = match ctx.rest {
+            Some(rest) => crate::simulate::StockMap { map: rest.clone(), bottom: ctx.stock_z().0, floor: ctx.rest_floor.cloned() },
+            // A quarter of the radius: the check sees material 1.5 cells or more inside the
+            // tool's edge, and a bite narrower than that is no deeper cut worth a detour.
+            None => stock_in_frame(ctx, (tool.radius() / 4.0).max(ctx.tolerance))?,
+        };
+        let g = crate::linking::guard_links_and_entries(&mut tp, &lk, &mut stock, stepdown)?;
+        if g.links_lifted > 0 {
+            notice.value("links_lifted", g.links_lifted);
+        }
+        if g.entries_ramped > 0 {
+            notice.value("entries_ramped", g.entries_ramped);
+        }
+        if g.entries_plunged > 0 {
+            notice.issue(Issue::warning(
+                "deep_plunge",
+                format!("{} entries plunge through more than the stepdown of uncut material with no pass to ramp along", g.entries_plunged),
+            ));
+        }
+    }
     lk.retract_clearance(&mut tp)?;
     notice.value("levels", zs.len());
     notice.value("rings", rings);
@@ -348,6 +372,29 @@ fn pocket3d(
     }
     notice.value("cl_cells", surf.map.z.len());
     Ok((tp, notice))
+}
+
+/// The stock as a map in the operation's frame, at about `cell`. Seen from a tilted frame (3+2
+/// work), it is its outline filled up to its highest point: more material than there is, so a
+/// check against it errs on the safe side.
+fn stock_in_frame(ctx: &Context, cell: f64) -> Result<crate::simulate::StockMap> {
+    let outline = ctx.stock_outline();
+    let b = polyline::bounds_of(&outline);
+    let cell = cell.max(((b.max.x - b.min.x) * (b.max.y - b.min.y) / 4.0e6).sqrt());
+    if ctx.frame == crate::frame::Frame::IDENTITY {
+        return crate::simulate::StockMap::new(&ctx.stock, cell);
+    }
+    let (lo, hi) = ctx.stock_z();
+    let shape = crate::setup::StockShape::Box { min: Vec3::new(b.min.x, b.min.y, lo), max: Vec3::new(b.max.x, b.max.y, hi) };
+    let mut stock = crate::simulate::StockMap::new(&shape, cell)?;
+    for j in 0..stock.map.ny {
+        for i in 0..stock.map.nx {
+            if !polyline::set_contains(&outline, stock.map.point(i, j)) {
+                stock.map.set(i, j, f64::NEG_INFINITY);
+            }
+        }
+    }
+    Ok(stock)
 }
 
 /// Morph: passes morphed between the two rails (in XY), dropped onto the surface.

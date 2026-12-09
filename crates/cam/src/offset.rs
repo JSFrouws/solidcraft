@@ -445,7 +445,7 @@ fn deep_point_lost(from: &[Poly], to: &[Poly], step: f64, tol: f64) -> bool {
 }
 
 /// The connected areas of a normalized set: each outer loop with the holes it directly holds.
-fn components(set: &[Poly]) -> Vec<Vec<Poly>> {
+pub(crate) fn components(set: &[Poly]) -> Vec<Vec<Poly>> {
     let outers: Vec<usize> = (0..set.len()).filter(|&i| set.get(i).is_some_and(|p| polyline::is_ccw(p))).collect();
     let mut comps: Vec<Vec<Poly>> = outers.iter().filter_map(|&i| set.get(i).map(|p| vec![p.clone()])).collect();
     for p in set.iter().filter(|p| !polyline::is_ccw(p)) {
