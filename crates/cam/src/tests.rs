@@ -1922,3 +1922,24 @@ fn the_default_post_is_the_machine_s_own_else_by_its_axes() {
         assert!(Post::builtin(id).is_some(), "{}: {id}", e.id);
     }
 }
+
+/// The cells of an accelerator's map the CPU drops again: those the accelerator marked unsure,
+/// and both sides of a step of more than four cells between neighbours; nothing else.
+#[test]
+fn accelerated_maps_recheck_marked_cells_and_cliffs() {
+    let bounds = solidcraft_geom::Aabb2 { min: Vec2::new(0.0, 0.0), max: Vec2::new(0.35, 0.35) };
+    let mut map = HeightMap::new(bounds, 0.1, 0.0).unwrap();
+    assert_eq!((map.nx, map.ny), (5, 5));
+    // A step of 0.41 (over four cells) at (1, 1), one of 0.39 at (3, 3); (4, 0) marked.
+    map.z[6] = 0.41;
+    map.z[18] = 0.39;
+    let mut unsure = vec![false; 25];
+    unsure[4] = true;
+    let redo = crate::accel::recheck(&map, &unsure);
+    let mut want = vec![false; 25];
+    for k in [6, 1, 5, 7, 11, 4] {
+        want[k] = true;
+    }
+    assert_eq!(redo, want);
+    assert_eq!(crate::accel::recheck(&map, &[]), want.iter().enumerate().map(|(k, w)| *w && k != 4).collect::<Vec<_>>());
+}

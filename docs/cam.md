@@ -153,9 +153,11 @@ stock, with a post up to where the surface should be, and its notice gives `goug
 Generation and simulation use every CPU core and give the same G-code on every machine. The
 GPU can compute the cutter-location maps and sweep the stock as well (`SOLIDCRAFT_CAM_GPU=1`,
 off by default): it is faster on big parts, but it works in f32, so its G-code can differ by
-micrometres from one GPU to another and from the CPU's. An operation or simulation that used it
-says so with the info issue `accelerated` and names the device in its `accelerator` value. Any
-GPU failure falls back to the CPU.
+micrometres from one GPU to another and from the CPU's. The heights f32 cannot settle are
+computed again on the CPU: a cliff between neighbouring cells, and a contact exactly at the rim
+of the tool, which f32 and the CPU may count differently. An operation or simulation that used
+it says so with the info issue `accelerated` and names the device in its `accelerator` value.
+Any GPU failure falls back to the CPU.
 
 ## The Manufacture workspace
 

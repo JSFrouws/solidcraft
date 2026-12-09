@@ -4,6 +4,12 @@
 // edges. Triangles are binned in XY; each bin's triangles are stored relative to the bin's
 // reference grid node (so the f32 offsets stay small) and sorted by their top, highest first,
 // so a cell stops reading a bin once nothing left in it can reach above what it has.
+//
+// Each cell writes two words: its height, and 1 where the height may rest on a tie at the rim of
+// the tool (a vertex or an edge within RIM of the tool's radius, high enough to matter). Whether
+// such a contact counts flips on the last bits, and f32 and the CPU's f64 can decide it
+// differently, by up to the height step to the next contact; the CAM crate recomputes those
+// cells on the CPU.
 
 struct Params {
     cell: f32,
@@ -43,6 +49,22 @@ struct Bin {
 @group(0) @binding(1) var<storage, read> tris: array<Tri>;
 @group(0) @binding(2) var<storage, read> bins: array<Bin>;
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
+
+// How near the tool's radius (mm, in XY) a vertex or an edge counts as a tie at the rim: well
+// above the f32 rounding of the offsets from a bin's node (about 1e-6 mm).
+const RIM: f32 = 1e-4;
+// How close below the cell's height a tie still matters (mm).
+const TIE_Z: f32 = 1e-5;
+
+// The highest tip height a tie at the rim would give in this cell, counted or not.
+var<private> tie: f32;
+
+// Notes a contact at XY distance `dist` from the axis, at height `z`, when it lies at the rim.
+fn rim(dist: f32, z: f32) {
+    if (abs(dist - P.r) <= RIM) {
+        tie = max(tie, z - profile(P.r));
+    }
+}
 
 fn profile(rho: f32) -> f32 {
     let x = clamp(rho, 0.0, P.r);
@@ -90,19 +112,23 @@ fn edge_eval(xy: vec2<f32>, ang: f32, a: vec3<f32>, d: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(a.z + cz - P.rc, 1.0);
 }
 
-fn seg_dist(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+// The XY distance from p to the segment a-b, and the segment's parameter at the nearest point.
+fn seg_near(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
     let d = b - a;
     let l2 = dot(d, d);
     var t = 0.0;
     if (l2 > 0.0) {
         t = clamp(dot(p - a, d) / l2, 0.0, 1.0);
     }
-    return length(p - (a + d * t));
+    return vec2<f32>(length(p - (a + d * t)), t);
 }
 
 fn edge(xy: vec2<f32>, a: vec3<f32>, b: vec3<f32>, best: f32) -> f32 {
     var z = best;
-    if (seg_dist(xy, a.xy, b.xy) > P.r + 1e-6) {
+    let near = seg_near(xy, a.xy, b.xy);
+    // An edge grazing the rim: the tool touches it (if at all) where it is nearest the axis.
+    rim(near.x, a.z + (b.z - a.z) * near.y);
+    if (near.x > P.r + 1e-6) {
         return z;
     }
     let d = b - a;
@@ -185,6 +211,7 @@ fn drop_tri(xy: vec2<f32>, t: Tri, best_in: f32) -> f32 {
         if (k == 1) { v = b; }
         if (k == 2) { v = c; }
         let rho = length(v.xy - xy);
+        rim(rho, v.z);
         if (rho <= P.r + 1e-6) {
             best = max(best, v.z - profile(rho));
         }
@@ -220,6 +247,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     var best = P.floor;
+    tie = -3.0e38;
     let ii = i32(i);
     let jj = i32(j);
     let reach = i32(P.reach);
@@ -239,16 +267,18 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 if (t.n.w <= best) {
                     break; // sorted by top: nothing further in this bin reaches higher
                 }
-                // Nearest point of the triangle's XY box; past the tool's reach, or unable to
-                // lift the tip above what we have, it is skipped.
+                // Nearest point of the triangle's XY box; past the tool's reach (and its rim's
+                // ties), or unable to lift the tip above what we have, it is skipped.
                 let g = max(max(t.bb.xy - xy, xy - t.bb.zw), vec2<f32>(0.0, 0.0));
                 let dmin = length(g);
-                if (dmin > P.r + 1e-6 || t.n.w - profile(dmin) <= best) {
+                if (dmin > P.r + RIM || t.n.w - profile(dmin) <= best) {
                     continue;
                 }
                 best = drop_tri(xy, t, best);
             }
         }
     }
-    out[id.y * P.nx + i] = best;
+    let k = 2u * (id.y * P.nx + i);
+    out[k] = best;
+    out[k + 1u] = select(0.0, 1.0, tie >= best - TIE_Z);
 }

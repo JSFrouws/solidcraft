@@ -799,23 +799,21 @@ impl Context<'_> {
             && let Some(acc) = crate::accel::accelerator()
         {
             let mut map = HeightMap::new(*bounds, cell, floor)?;
-            if let Some(z) = acc.cl_map(mesh, tool, &map, floor)
-                && z.len() == map.z.len()
+            if let Some(gpu) = acc.cl_map(mesh, tool, &map, floor)
+                && gpu.z.len() == map.z.len()
+                && (gpu.unsure.is_empty() || gpu.unsure.len() == map.z.len())
             {
                 self.accelerated.record(acc.device_name());
-                for (out, v) in map.z.iter_mut().zip(z) {
+                for (out, v) in map.z.iter_mut().zip(gpu.z) {
                     *out = if v > floor { (v + axial).max(floor) } else { floor };
                 }
-                // Where the surface is nearly vertical between neighbouring cells (a wall's foot,
-                // an edge running off the part) the height is ill-conditioned: a rounding of the
-                // accelerator's position moves it across the wall. Those cells, about one in a
-                // hundred, are dropped exactly on the CPU.
-                let first = map.clone();
-                let (nx, ny, steep) = (map.nx, map.ny, cell * 4.0);
+                // The cells the accelerator's f32 cannot settle (ties at the rim of the tool,
+                // cliffs between neighbours) are dropped exactly on the CPU.
+                let redo = crate::accel::recheck(&map, &gpu.unsure);
+                let nx = map.nx;
                 map.fill(|i, j, p, z| {
-                    let near = [(i.wrapping_sub(1), j), (i + 1, j), (i, j.wrapping_sub(1)), (i, j + 1)];
-                    let cliff = near.iter().any(|&(a, b)| a < nx && b < ny && first.get(a, b).is_some_and(|w| (w - z).abs() > steep));
-                    let z = if cliff { mesh.drop(tool, &Frame::IDENTITY, p, floor).map_or(floor, |c| c.z + axial).max(floor) } else { z };
+                    let again = redo.get(j * nx + i).copied().unwrap_or(false);
+                    let z = if again { mesh.drop(tool, &Frame::IDENTITY, p, floor).map_or(floor, |c| c.z + axial).max(floor) } else { z };
                     if fixtures_in { z.max(fixture(p)).max(floor) } else { z }
                 });
                 return Ok(map);
