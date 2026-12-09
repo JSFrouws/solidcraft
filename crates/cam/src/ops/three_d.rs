@@ -765,9 +765,12 @@ pub(crate) fn scallop_with(op: &Operation, ctx: &Context, stepover: f64, directi
     };
     let step = sample_step(ctx);
     let ball = matches!(vtool.kind, crate::tool::ToolKind::BallEnd);
-    // Where the boundary is the part's own outline, a ball is taken to the faces' edges.
+    // Where the boundary is the part's own outline with the tool's centre on it (`center`, the
+    // default), a ball is taken to the faces' edges. `outside` keeps to the outline grown by
+    // the radius, as the other surface finishes do.
+    use crate::boundary::{Containment, Source};
     let plan = &ctx.boundary;
-    let own = plan.source == crate::boundary::Source::Part && plan.containment != crate::boundary::Containment::Inside && plan.offset == 0.0;
+    let own = plan.source == Source::Part && matches!(plan.containment, Containment::Center | Containment::Auto) && plan.offset == 0.0;
     let edge = match ctx.model {
         Some(m) if ball && own => Some(crate::boundary::silhouette(m, ctx.tolerance)?),
         _ => None,
@@ -786,12 +789,67 @@ pub(crate) fn scallop_with(op: &Operation, ctx: &Context, stepover: f64, directi
         edge: edge.as_deref().map(|e| (e, &normal as super::scallop_rings::Normal)),
         reach,
     };
-    let rings = super::scallop_rings::rings(&boundary, &grow)?;
+    let mut notice = Notice::default();
+    let mut rings = super::scallop_rings::rings(&boundary, &grow)?;
+    // An area whose rings stop short of its middle leaves a point farther than a stepover and a
+    // half from every ring. Under the cusp rule the rings are grown again by distance; if a gap
+    // is still left, the notice says where.
+    let limit = stepover * 1.5;
+    let mut gap = rings.widest_gap(grow.spacing);
+    if grow.rule == ScallopRule::Cusp && gap.is_some_and(|(d, _)| d > limit) {
+        let by_distance = super::scallop_rings::rings(&boundary, &super::scallop_rings::Grow { rule: ScallopRule::Distance, ..grow })?;
+        let other = by_distance.widest_gap(grow.spacing);
+        if other.map_or(0.0, |g| g.0) < gap.map_or(0.0, |g| g.0) {
+            notice.issue(Issue::info(
+                "scallop_distance",
+                "the passes are an even distance apart, not an even ridge height: grown by ridge height they stopped short of the middle of an area",
+            ));
+            (rings, gap) = (by_distance, other);
+        }
+    }
+    if let Some((d, at)) = gap.filter(|(d, _)| *d > limit) {
+        notice.issue(
+            Issue::warning(
+                "scallop_uncut",
+                format!(
+                    "an area is left uncut: a point at ({:.2}, {:.2}) is {:.2} mm from the nearest pass (a smaller stepover, or Parallel for this area)",
+                    at.x,
+                    at.y,
+                    d
+                ),
+            )
+            .parameter("stepover", r3(stepover)),
+        );
+    }
+    if rings.fell_back > 0 {
+        let share = rings.fell_back as f64 / rings.stepped.max(1) as f64 * 100.0;
+        notice.issue(Issue::info(
+            "scallop_rule",
+            format!(
+                "{} of {} pass points ({share:.1} %) step an even distance in, not an even ridge height, where the surface is rough or a corner is tight",
+                rings.fell_back, rings.stepped
+            ),
+        ));
+    }
     // The rings need no height map: every point is an exact drop. The first ring may run up to
     // the tool radius outside the boundary (to reach the part's edge), so passes and links are
-    // held to the boundary grown by that.
+    // held to the boundary grown by that and a stepover, and to the stock as the boundary is.
     let b = polyline::bounds_of(&boundary);
-    let held = if reach > 0.0 { offset::offset_set(&boundary, reach + stepover, ctx.tolerance.max(1e-3))? } else { boundary };
+    let held = if reach > 0.0 {
+        let grown = offset::offset_set(&boundary, reach + stepover, ctx.tolerance.max(1e-3))?;
+        let stock = if plan.clip_to_stock { offset::offset_set(&ctx.stock_outline(), tool.radius(), ctx.tolerance.max(1e-3))? } else { Vec::new() };
+        match stock.iter().find(|p| polyline::is_ccw(p)) {
+            Some(clip) => {
+                let clipped = polyline::normalize_set(
+                    &grown.iter().map(|p| crate::boundary::clip_convex(p, clip)).filter(|p| p.len() >= 3).collect::<Vec<_>>(),
+                );
+                if clipped.is_empty() { grown } else { clipped }
+            }
+            None => grown,
+        }
+    } else {
+        boundary
+    };
     let surf = Surface { boundary: held, map: HeightMap { origin: b.min, cell: 1.0, nx: 1, ny: 1, z: vec![BLOCKED] }, floor };
     let mut passes: Vec<Pass> = Vec::new();
     let mut last: Option<Vec2> = None;
@@ -817,7 +875,6 @@ pub(crate) fn scallop_with(op: &Operation, ctx: &Context, stepover: f64, directi
     // the surface.
     run_surface_passes(&lk, &mut tp, &passes, ctx, &surf, &vtool, (stepover * 3.0).max(tool.diameter))?;
     lk.retract_clearance(&mut tp)?;
-    let mut notice = Notice::default();
     notice.value("passes", passes.len());
     notice.value("rings", rings.levels.len());
     Ok((tp, notice))

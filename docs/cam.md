@@ -384,7 +384,10 @@ lists them.
 `shank_collision`, `holder_collision`, `fixture_collision`, `rapid_collision`, `gouge`,
 `unknown_parameter` (with the nearest valid name), `machine_axes` (the machine has fewer axes
 than the operation needs), `not_generated`, `sketch_not_level`, `face_not_level`,
-`hole_not_aligned`, `generation_failed`, `accelerated` (info: the GPU did part of the work).
+`hole_not_aligned`, `generation_failed`, `accelerated` (info: the GPU did part of the work),
+`scallop_rule`, `scallop_distance` (info: Scallop stepped by distance, not by ridge height, in
+part or in all) and `scallop_uncut` (warning: Scallop's rings stopped short of the middle of an
+area; see [cam-operations.md](cam-operations.md)).
 
 ## Where things live
 

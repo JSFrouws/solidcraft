@@ -35,7 +35,7 @@ category's panel) and a `type` of `cam.operation.add`.
 | Parallel | Raster, Linear | `parallel` | passes at an angle following the surface, slope limits |
 | 3D Contour | Waterline, Z-level finishing | `contour3d` | the surface's level contours at each stepdown |
 | Steep and Shallow | Hybrid | `steep_shallow` | waterlines on steep areas, parallel on shallow |
-| Scallop | Constant stepover, Equidistant | `scallop` | passes at equal surface distance |
+| Scallop | Constant stepover, Equidistant | `scallop` | rings grown inward from the boundary on the surface, an even ridge height apart (see below) |
 | Pencil | Corner cleanup, Rest finishing | `pencil` | passes where the tool touches two faces |
 | Horizontal | Flat, Flat areas | `horizontal` | finds flat areas and clears each at its level |
 | Spiral | | `spiral` | outward spiral on the surface |
@@ -45,6 +45,40 @@ category's panel) and a `type` of `cam.operation.add`.
 | Morph | Blend, Morph between curves | `morph` | passes morphed between two rails, on the surface |
 | Ramp | | planned | waterlines that ramp between levels |
 | Geodesic | | planned | constant geodesic distance over free-form surfaces |
+
+### Scallop
+
+Scallop grows its passes as rings, from the boundary inward, each from the one before on the
+surface itself, and finishes one area to its middle before it starts the next. How far each
+point of a ring steps in to make the next one is set by one of two rules:
+
+- **Ridge height** (the default with a ball): the ridge left between two passes is as high as
+  the one a stepover leaves on a flat. The passes are wider apart on a crown, where they fan
+  apart below the tool, and closer together in a hollow. The step is kept between three
+  quarters of the distance step and two stepovers.
+- **Distance**: the tool's positions on neighbouring passes are a stepover apart. Scallop uses
+  it with a bull nose or a flat end, with a stepover of 1.9 ball radii or more, and with a
+  ball wherever the ridge height cannot be followed:
+  - a point where the ridge height does not grow with the step (the tool rides over bumps
+    between the two passes);
+  - a whole loop where more than one point in twenty steps by half a stepover more or less
+    than the points around it (rough ground, where the ridge is nearly nothing over each bump
+    and deep in each hollow): a ring stepped that unevenly folds over itself;
+  - the whole operation, when the rings grown by ridge height stop short of the middle of an
+    area and the rings grown by distance do not.
+
+  The notice says when it was used (`scallop_rule`, `scallop_distance`).
+
+Every point is an exact drop of the tool; there is no height map. With a ball and the part's
+outline as the boundary (`center`), the first ring runs where the ball touches each face at its
+edge (see [cam-boundaries.md](cam-boundaries.md)).
+
+The notice gives the values `passes` (the passes cut, once each ring is split where it leaves
+the boundary) and `rings` (the rings grown, closing rings included), the boundary's values, and
+these issues: `scallop_rule` (info: how many of the points stepped by distance),
+`scallop_distance` (info: the whole operation stepped by distance) and `scallop_uncut`
+(warning: a point inside the first ring lies more than a stepover and a half from every pass,
+with where it is).
 
 ## Drilling
 

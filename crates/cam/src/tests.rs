@@ -972,6 +972,162 @@ fn scallop_finishing_follows_a_sphere_ring_by_ring() {
     assert_eq!(tp.moves.iter().filter(|m| m.kind == MoveKind::Plunge).count(), 1);
 }
 
+/// A dome (a sphere's cap, 10.4 mm across its foot) on a 30 mm square slab.
+fn dome_on_a_slab() -> Mesh {
+    let mut dome = sphere_mesh(Vec3::new(0.0, 0.0, -6.0), 12.0, 96);
+    dome.triangles.retain(|t| t.iter().all(|i| dome.positions[*i as usize].z >= -1e-9));
+    let slab = box_mesh(Vec3::new(-15.0, -15.0, -3.0), Vec3::new(15.0, 15.0, 0.0));
+    let base = dome.positions.len() as u32;
+    dome.positions.extend(slab.positions);
+    dome.normals.extend(slab.normals);
+    dome.triangles.extend(slab.triangles.iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
+    dome
+}
+
+/// Scallop on `mesh` with a 6 mm ball, 0.8 mm stepover and 0.01 mm tolerance, within
+/// `boundary`, by `rule`.
+fn scallop_on(mesh: &DropMesh, boundary: crate::boundary::Plan, rule: crate::ops::scallop_rings::Rule) -> (Toolpath, crate::notice::Notice) {
+    let tool = ball(6.0);
+    let mut ctx = ctx_3d(&tool, mesh, heights(mesh.bounds.max.z, mesh.bounds.min.z));
+    ctx.tolerance = 0.01;
+    ctx.boundary = boundary;
+    let o = op(OpKind::Scallop { stepover: 0.8, direction: crate::ops::Direction::Climb });
+    crate::ops::three_d::scallop_with(&o, &ctx, 0.8, crate::ops::Direction::Climb, rule).unwrap()
+}
+
+/// How often a cutting pass turns by more than 20 degrees in plan.
+fn sharp_turns(tp: &Toolpath) -> usize {
+    let cuts: Vec<Vec2> = tp.moves.iter().filter(|m| m.kind == MoveKind::Cut).map(|m| Vec2::new(m.to.x, m.to.y)).collect();
+    cuts.windows(3)
+        .filter(|w| {
+            let (a, b) = (w[1] - w[0], w[2] - w[1]);
+            a.len() > 1e-6 && b.len() > 1e-6 && (a.dot(b) / a.len() / b.len()).clamp(-1.0, 1.0).acos().to_degrees() > 20.0
+        })
+        .count()
+}
+
+fn plunges(tp: &Toolpath) -> usize {
+    tp.moves.iter().filter(|m| m.kind == MoveKind::Plunge).count()
+}
+
+/// The most material a 6 mm ball's toolpath leaves on `mesh` within `half` of the middle in x
+/// and y (simulated on a 0.1 mm grid), and where.
+fn most_left_within(mesh: &DropMesh, tp: &Toolpath, half: f64) -> (f64, Vec2) {
+    let tool = ball(6.0);
+    let ctx = ctx_3d(&tool, mesh, heights(mesh.bounds.max.z, mesh.bounds.min.z));
+    let mut stock = StockMap::new(&ctx.stock, 0.1).unwrap();
+    let model = model_map(mesh, &stock.map, mesh.bounds.min.z - 10.0);
+    simulate(&mut stock, &tool, tp, None, Some(&model), Some(mesh), None, 0.01).unwrap();
+    let mut worst = (0.0, Vec2::new(0.0, 0.0));
+    for j in 0..stock.map.ny {
+        for i in 0..stock.map.nx {
+            let q = stock.map.point(i, j);
+            let left = stock.map.z[j * stock.map.nx + i] - model.z[j * model.nx + i];
+            if q.x.abs() <= half && q.y.abs() <= half && left > worst.0 {
+                worst = (left, q);
+            }
+        }
+    }
+    worst
+}
+
+#[test]
+fn scallop_finishes_a_bumpy_terrain_without_leaving_an_area_uncut() {
+    use crate::boundary::{Containment, Plan, Source};
+    use crate::ops::scallop_rings::Rule;
+    // Quads 0.75 mm across at random heights up to 3 mm: the ridge a 6 mm ball leaves is nearly
+    // nothing over each bump and deep in each hollow, and changes faster along a ring than a
+    // ring can follow. Grown by ridge height alone, the rings folded over and whole loops were
+    // dropped: 10 rings and 10 plunges where the distance rule makes 19 and 1, and an area round
+    // (-2.2, -0.8) left 4.6 mm high.
+    let mesh = DropMesh::new(&terrain_mesh(40, 30.0, 3));
+    let part = Plan::fixed(Source::Part, Containment::Center);
+    let (by_distance, _) = scallop_on(&mesh, part.clone(), Rule::Distance);
+    let (tp, notice) = scallop_on(&mesh, part, Rule::Cusp);
+    assert!(plunges(&tp) <= plunges(&by_distance) + 1, "{} plunges, {} by distance", plunges(&tp), plunges(&by_distance));
+    assert!(notice.values["rings"].as_u64().unwrap() >= 15, "{:?}", notice.values);
+    assert!(notice.issues.iter().all(|i| i.code != "scallop_uncut"), "{:?}", notice.issues);
+    assert!(notice.issues.iter().any(|i| i.code == "scallop_rule"), "{:?}", notice.issues);
+    // No island: nothing inside the part's edge (where the ball cannot reach the hollows)
+    // stands higher than the distance rule leaves.
+    let (left, at) = most_left_within(&mesh, &tp, 11.0);
+    let (left_by_distance, _) = most_left_within(&mesh, &by_distance, 11.0);
+    assert!(left <= left_by_distance + 0.1, "{left} mm left at {at:?}, {left_by_distance} by distance");
+    // The same with the part grown to the outside and with the stock as the boundary (31 and
+    // 19 plunges before).
+    for plan in [Plan::fixed(Source::Part, Containment::Outside), Plan::fixed(Source::Stock, Containment::Center)] {
+        let (tp, notice) = scallop_on(&mesh, plan.clone(), Rule::Cusp);
+        assert!(plunges(&tp) <= 2, "{plan:?}: {} plunges", plunges(&tp));
+        assert!(notice.issues.iter().all(|i| i.code != "scallop_uncut"), "{plan:?}: {:?}", notice.issues);
+    }
+}
+
+#[test]
+fn scallop_by_ridge_height_turns_about_as_often_as_by_distance_on_a_dome() {
+    use crate::boundary::{Containment, Plan, Source};
+    use crate::ops::scallop_rings::Rule;
+    // Where the dome meets the slab the ball leaves a fillet no step removes; the ridge rule
+    // crowded the passes into that corner, unevenly from point to point (384 turns over 20
+    // degrees against 119 by distance).
+    let mesh = DropMesh::new(&dome_on_a_slab());
+    let part = Plan::fixed(Source::Part, Containment::Center);
+    let (by_distance, _) = scallop_on(&mesh, part.clone(), Rule::Distance);
+    let (tp, _) = scallop_on(&mesh, part, Rule::Cusp);
+    assert!(sharp_turns(&tp) * 4 <= sharp_turns(&by_distance) * 5, "{} turns, {} by distance", sharp_turns(&tp), sharp_turns(&by_distance));
+    assert_eq!(plunges(&tp), 1);
+    // And it still leaves less than the distance rule.
+    let (left, _) = most_left_within(&mesh, &tp, 14.0);
+    let (left_by_distance, _) = most_left_within(&mesh, &by_distance, 14.0);
+    assert!(left < left_by_distance, "{left} mm left, {left_by_distance} by distance");
+}
+
+#[test]
+fn scallop_rings_that_stop_short_of_the_middle_leave_a_gap_it_can_find() {
+    // One ring round a 20 mm square and nothing inside it: the middle is 10 mm from the ring.
+    let rings = crate::ops::scallop_rings::Rings {
+        levels: vec![vec![rect(Vec2::new(-10.0, -10.0), Vec2::new(10.0, 10.0))]],
+        parents: vec![vec![None]],
+        stepped: 0,
+        fell_back: 0,
+    };
+    let (gap, at) = rings.widest_gap(0.4).unwrap();
+    assert!(close(gap, 10.0, 0.3) && at.len() < 0.3, "{gap} at {at:?}");
+}
+
+#[test]
+fn scallop_with_a_ball_reaches_the_faces_edges_on_center_and_runs_outside_on_outside() {
+    use crate::boundary::{Containment, Plan, Source};
+    use crate::ops::scallop_rings::Rule;
+    let mesh = DropMesh::new(&dome_on_a_slab());
+    let reach = |tp: &Toolpath| tp.moves.iter().filter(|m| m.kind == MoveKind::Cut).map(|m| m.to.x.abs().max(m.to.y.abs())).fold(0.0, f64::max);
+    // `center`: the slab's top runs flat to its edge, so the ball's centre stops on the edge.
+    let (center, _) = scallop_on(&mesh, Plan::fixed(Source::Part, Containment::Center), Rule::Cusp);
+    assert!(close(reach(&center), 15.0, 0.1), "{}", reach(&center));
+    // `outside`: the outline grown by the radius, half a stepover in.
+    let (outside, _) = scallop_on(&mesh, Plan::fixed(Source::Part, Containment::Outside), Rule::Cusp);
+    assert!(close(reach(&outside), 15.0 + 3.0 - 0.4, 0.1), "{}", reach(&outside));
+}
+
+#[test]
+fn scallop_reaching_the_faces_edges_keeps_to_the_stock() {
+    use crate::boundary::{Containment, Plan, Source};
+    // The stock is 20 mm wide, the slab 30 mm: the boundary is the slab's outline clipped to
+    // the stock grown by the tool's radius (13 mm from the middle). The first ring follows the
+    // faces' edges at 15 mm; the passes and the links between them keep to the boundary's
+    // clip, not to the part's outline grown by a radius and a stepover.
+    let mesh = DropMesh::new(&dome_on_a_slab());
+    let tool = ball(6.0);
+    let mut ctx = ctx_3d(&tool, &mesh, heights(mesh.bounds.max.z, mesh.bounds.min.z));
+    ctx.tolerance = 0.01;
+    ctx.stock = StockShape::Box { min: Vec3::new(-10.0, -15.0, -3.0), max: Vec3::new(10.0, 15.0, 6.0) };
+    ctx.boundary = Plan::fixed(Source::Part, Containment::Center);
+    let o = op(OpKind::Scallop { stepover: 0.8, direction: crate::ops::Direction::Climb });
+    let (tp, _) = generate(&o, &ctx).unwrap();
+    let out = tp.moves.iter().filter(|m| m.kind != MoveKind::Rapid).map(|m| m.to.x.abs()).fold(0.0, f64::max);
+    assert!(out <= 13.0 + 0.02, "a move {out} mm from the middle, past the stock grown by the radius");
+    assert!(out >= 12.5, "{out}");
+}
+
 #[test]
 fn waterline_contours_of_a_box_are_rectangles_offset_by_the_radius() {
     let mesh = DropMesh::new(&box_mesh(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 20.0, 10.0)));

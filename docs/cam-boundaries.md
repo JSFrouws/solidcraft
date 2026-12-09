@@ -73,6 +73,18 @@ Every area operation has a `boundary`:
 | surface finishing (`parallel`, `scallop`, `spiral`, `radial`, `pencil`, `horizontal`, `morphed_spiral`, `project`, `morph`, `multi_axis_contour`) | part | center | no passes run over the stock around the part |
 | a setup with no bodies | stock | outside | there is no part to follow |
 
+**Scallop with a ball tool** is the one surface finish that goes past the part's outline with
+`center`. Its first ring is the outline moved by the ball's radius times the lean of the face
+at the edge (the sine of its slope), so the ball touches each face right up to its edge: out
+past the outline over a face that falls away to its edge (by up to the full radius at a
+vertical one), and in from it under a face that rises to its edge. On a flat face the ring
+runs on the outline. The passes and the links between them are held to the outline grown by
+the radius and a stepover, clipped to the stock as the boundary is. To keep Scallop to the
+outline instead, give the boundary any `offset` other than 0 (a small negative one keeps the
+tool's centre just inside it). With `outside` Scallop starts half a stepover inside the
+outline grown by the radius, as the other finishes do, so `center` and `outside` give
+different toolpaths.
+
 A source that cannot be used falls back and says so: `part` without bodies, `rest` without
 rest machining. `selection` with nothing picked is refused: machining somewhere else instead
 would surprise. The operation editor's **Use Selected** fills the geometry from the viewport's

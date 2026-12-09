@@ -29,10 +29,10 @@ pub(crate) enum Rule {
 
 /// Where the tool comes to rest at a point in plan: its position, and the surface normal where
 /// it touches (straight up where it touches nothing).
-pub(crate) type Eval<'a> = &'a dyn Fn(Vec2) -> (Vec3, Vec3);
+pub(crate) type Eval<'a> = &'a (dyn Fn(Vec2) -> (Vec3, Vec3) + Sync);
 
 /// The part's surface normal under a point in plan (straight up where there is none).
-pub(crate) type Normal<'a> = &'a dyn Fn(Vec2) -> Vec3;
+pub(crate) type Normal<'a> = &'a (dyn Fn(Vec2) -> Vec3 + Sync);
 
 pub(crate) struct Grow<'a> {
     pub stepover: f64,
@@ -56,6 +56,10 @@ pub(crate) struct Grow<'a> {
 pub(crate) struct Rings {
     pub levels: Vec<Vec<Poly>>,
     pub parents: Vec<Vec<Option<(usize, usize)>>>,
+    /// Ring points stepped in all, and how many of them the cusp rule left to the distance
+    /// rule (where the ridge height did not grow with the step).
+    pub stepped: usize,
+    pub fell_back: usize,
 }
 
 /// Most rings one operation grows.
@@ -66,6 +70,14 @@ const MAX_RING_POINTS: usize = 40_000;
 const MAX_POINTS: usize = 6_000_000;
 /// Most crossings one raw ring is cut at.
 const MAX_CROSSINGS: usize = 200_000;
+/// Ridge heights read along each step under the cusp rule, to bracket it and to see that the
+/// height grows with the step.
+const CUSP_SAMPLES: usize = 4;
+/// The least step under the cusp rule, as a share of the distance step.
+const CUSP_FLOOR: f64 = 0.75;
+/// Under the cusp rule a loop steps by distance when more than one point in this many steps
+/// by half a stepover more or less than the points around it.
+const ROUGH_SHARE: usize = 20;
 /// Rings in a row that may fail to shrink the area before growing stops.
 const MAX_STALLED: usize = 64;
 
@@ -92,27 +104,68 @@ impl Grow<'_> {
         (r - crest.dist(m)).clamp(0.0, r)
     }
 
-    /// How far the point `p` of a ring steps along `n` for `scale` stepovers.
-    fn step(&self, p: Vec2, n: Vec2, scale: f64) -> f64 {
+    /// How far the point `p` of a ring steps along `n` for `scale` stepovers, and whether the
+    /// cusp rule had to fall back to the distance rule there.
+    fn step(&self, p: Vec2, n: Vec2, scale: f64) -> (f64, bool) {
         let so = self.stepover * scale;
-        let rule = self.rule();
-        let (target, smax) = match rule {
-            Rule::Distance => (so, so),
-            Rule::Cusp => (self.radius - (self.radius * self.radius - so * so * 0.25).max(0.0).sqrt(), so * 2.0),
-        };
-        let base = (self.eval)(p);
-        let f = |s: f64| {
-            let b = (self.eval)(p + n * s);
-            match rule {
-                Rule::Distance => base.0.dist(b.0),
-                Rule::Cusp => self.cusp(base, b, (self.eval)(p + n * (s * 0.5)).0),
-            }
-        };
-        let f_max = f(smax);
-        if !(f_max > target) {
-            return smax;
+        if self.rule() == Rule::Distance {
+            return (self.distance_step(p, n, scale), false);
         }
-        let (mut lo, mut hi, mut f_lo, mut f_hi) = (0.0, smax, 0.0, f_max);
+        let base = (self.eval)(p);
+        // The cusp rule. The ridge height is read at four steps up to the most the rule allows
+        // (two stepovers), from the tool's positions at every eighth of that.
+        let target = self.radius - (self.radius * self.radius - so * so * 0.25).max(0.0).sqrt();
+        let smax = so * 2.0;
+        let at: Vec<(Vec3, Vec3)> = (1..=CUSP_SAMPLES * 2).map(|k| (self.eval)(p + n * (smax * k as f64 / (CUSP_SAMPLES * 2) as f64))).collect();
+        let pos = |k: usize| if k == 0 { base } else { at[k - 1] };
+        let h: Vec<f64> = (0..=CUSP_SAMPLES).map(|k| if k == 0 { 0.0 } else { self.cusp(base, pos(2 * k), pos(k).0) }).collect();
+        // Where the ridge height does not grow with the step (a rough surface, where the tool
+        // rides over bumps between the two passes), bisection may land on any one of several
+        // steps, and neighbouring points jump between them: the ring folds over, and loops of
+        // it are lost. Those points step by the plain distance instead.
+        let slack = (target * 0.25).max(self.tolerance);
+        let mut highest = 0.0f64;
+        for v in &h[1..] {
+            if *v < highest - slack {
+                return (self.distance_step(p, n, scale), true);
+            }
+            highest = highest.max(*v);
+        }
+        // The first sample at the target height brackets the step.
+        let width = smax / CUSP_SAMPLES as f64;
+        let f = |s: f64| self.cusp(base, (self.eval)(p + n * s), (self.eval)(p + n * (s * 0.5)).0);
+        let c = match (1..=CUSP_SAMPLES).find(|k| h[*k] > target) {
+            Some(k) => self.bisect(&f, target, so, width * (k - 1) as f64, width * k as f64, Some((h[k - 1], h[k]))),
+            None => smax,
+        };
+        // In a concave corner tighter than about 2.3 ball radii the ball leaves a fillet that no
+        // step removes, and the cusp rule would crowd the passes into it, unevenly from point to
+        // point. The step is kept to at least three quarters of the distance step.
+        if c < so * CUSP_FLOOR {
+            let d = self.distance_step(p, n, scale) * CUSP_FLOOR;
+            if c < d {
+                return (d, true);
+            }
+        }
+        (c, false)
+    }
+
+    /// The step under the distance rule: the tool's positions `scale` stepovers apart.
+    fn distance_step(&self, p: Vec2, n: Vec2, scale: f64) -> f64 {
+        let so = self.stepover * scale;
+        let base = (self.eval)(p).0;
+        let f = |s: f64| base.dist((self.eval)(p + n * s).0);
+        self.bisect(&f, so, so, 0.0, so, None)
+    }
+
+    /// The step in `lo..hi` at which `f` reaches `target`, by bisection (`f` at the ends when
+    /// known; `f(lo)` is below the target and `f(hi)`, when it is above, brackets it).
+    fn bisect(&self, f: &dyn Fn(f64) -> f64, target: f64, so: f64, lo: f64, hi: f64, ends: Option<(f64, f64)>) -> f64 {
+        let (f_lo0, f_max) = ends.unwrap_or_else(|| (0.0, f(hi)));
+        if !(f_max > target) {
+            return hi;
+        }
+        let (mut lo, mut hi, mut f_lo, mut f_hi) = (lo, hi, f_lo0, f_max);
         for _ in 0..24 {
             if hi - lo <= so * 1e-3 {
                 break;
@@ -137,9 +190,12 @@ impl Grow<'_> {
     }
 
     /// The raw next ring of every loop: each point stepped inward (to its left), and per edge
-    /// whether it came out reversed (the ring folded over there).
-    fn stepped(&self, set: &[Poly], scale: f64) -> Vec<(Poly, Vec<bool>)> {
-        set.iter()
+    /// whether it came out reversed (the ring folded over there); and how many points fell back
+    /// to the distance rule. The points are independent, and are stepped on all the cores.
+    fn stepped(&self, set: &[Poly], scale: f64) -> (Vec<(Poly, Vec<bool>)>, usize) {
+        let mut fell_back = 0;
+        let raw = set
+            .iter()
             .map(|p| {
                 let n = p.len();
                 let items: Vec<(Vec2, Vec2)> = (0..n)
@@ -148,11 +204,34 @@ impl Grow<'_> {
                         (p[i], left)
                     })
                     .collect();
-                let raw: Poly = items.iter().map(|(q, left)| if left.len2() > 0.0 { *q + *left * self.step(*q, *left, scale) } else { *q }).collect();
+                let mut steps = crate::par::map(&items, |(q, left)| if left.len2() > 0.0 { self.step(*q, *left, scale) } else { (0.0, false) });
+                // Where the ridge height changes faster along the ring than a ring can follow
+                // (rough ground: little ridge over each bump, a deep one in each hollow between),
+                // neighbouring points step by very different lengths and the ring folds over
+                // itself. A loop with more than one point in twenty like that steps wholly by
+                // the distance rule.
+                if self.rule() == Rule::Cusp && n >= 5 {
+                    let so = self.stepover * scale;
+                    let v: Vec<f64> = steps.iter().map(|s| s.0).collect();
+                    let rough = (0..n)
+                        .filter(|i| {
+                            let mut near = [0usize, 1, 2, 3, 4].map(|k| v[(i + n + k - 2) % n]);
+                            near.sort_by(f64::total_cmp);
+                            (v[*i] - near[2]).abs() > so * 0.5
+                        })
+                        .count();
+                    if rough * ROUGH_SHARE > n {
+                        steps =
+                            crate::par::map(&items, |(q, left)| (if left.len2() > 0.0 { self.distance_step(*q, *left, scale) } else { 0.0 }, true));
+                    }
+                }
+                fell_back += steps.iter().filter(|s| s.1).count();
+                let raw: Poly = items.iter().zip(&steps).map(|((q, left), (s, _))| *q + *left * *s).collect();
                 let reversed = (0..n).map(|i| (raw[(i + 1) % n] - raw[i]).dot(p[(i + 1) % n] - p[i]) < 0.0).collect();
                 (raw, reversed)
             })
-            .collect()
+            .collect();
+        (raw, fell_back)
     }
 
     fn resampled(&self, loops: Vec<Poly>) -> Vec<Poly> {
@@ -224,7 +303,7 @@ pub(crate) fn rings(boundary: &[Poly], g: &Grow) -> Result<Rings> {
     let longest = boundary.iter().map(|p| polyline::perimeter(p)).fold(0.0, f64::max);
     let g = &Grow { spacing: g.spacing.max(longest * 1.5 / MAX_RING_POINTS as f64), ..*g };
     let mut current = g.resampled(g.first(boundary)?);
-    let mut out = Rings { levels: Vec::new(), parents: Vec::new() };
+    let mut out = Rings { levels: Vec::new(), parents: Vec::new(), stepped: 0, fell_back: 0 };
     let mut from: Vec<Option<(usize, usize)>> = vec![None; current.len()];
     let mut points = 0usize;
     let mut area = polyline::set_area(&current).abs();
@@ -234,7 +313,10 @@ pub(crate) fn rings(boundary: &[Poly], g: &Grow) -> Result<Rings> {
         if points > MAX_POINTS {
             return Err(CamError::TooLarge("scallop has too many points: use a larger stepover".into()));
         }
-        let next = unfold(&g.stepped(&current, 1.0), g.spacing * 4.0).map(|l| g.resampled(l)).unwrap_or_default();
+        let (raw, fell_back) = g.stepped(&current, 1.0);
+        out.stepped += current.iter().map(Vec::len).sum::<usize>();
+        out.fell_back += fell_back;
+        let next = unfold(&raw, g.spacing * 4.0).map(|l| g.resampled(l)).unwrap_or_default();
         // An area with no ring left inside it: its middle may be wider than one ball covers.
         let has_next = |l: &Poly| next.iter().any(|q| q.first().is_some_and(|p| polyline::contains(l, *p)));
         let dying: Vec<usize> = (0..current.len()).filter(|i| polyline::signed_area(&current[*i]) > 0.0 && !has_next(&current[*i])).collect();
@@ -242,7 +324,7 @@ pub(crate) fn rings(boundary: &[Poly], g: &Grow) -> Result<Rings> {
         let mut closing: Vec<Poly> = Vec::new();
         let mut closing_from: Vec<Option<(usize, usize)>> = Vec::new();
         if !dying.is_empty() {
-            for q in unfold(&g.stepped(&current, 0.5), g.spacing * 4.0).map(|l| g.resampled(l)).unwrap_or_default() {
+            for q in unfold(&g.stepped(&current, 0.5).0, g.spacing * 4.0).map(|l| g.resampled(l)).unwrap_or_default() {
                 if let Some(i) = q.first().and_then(|p| dying.iter().copied().find(|i| polyline::contains(&current[*i], *p))) {
                     closing.push(q);
                     closing_from.push(Some((level, i)));
@@ -275,7 +357,45 @@ pub(crate) fn rings(boundary: &[Poly], g: &Grow) -> Result<Rings> {
     Ok(out)
 }
 
+/// Most points the coverage check samples.
+const MAX_GAP_SAMPLES: usize = 250_000;
+
 impl Rings {
+    /// The point inside the first ring farthest in plan from every ring, sampled on a grid
+    /// `spacing` apart (widened on a large area), and that distance. Rings at most two
+    /// stepovers apart leave no point farther than a stepover from one; an area whose rings
+    /// stop short of its middle leaves one farther.
+    pub(crate) fn widest_gap(&self, spacing: f64) -> Option<(f64, Vec2)> {
+        let outer = self.levels.first()?;
+        let all: Vec<Poly> = self.levels.iter().flatten().cloned().collect();
+        let b = polyline::bounds_of(outer);
+        let size = b.max - b.min;
+        if !(spacing > 0.0 && size.x.is_finite() && size.y.is_finite()) {
+            return None;
+        }
+        let spacing = spacing.max((size.x * size.y / MAX_GAP_SAMPLES as f64).sqrt());
+        let (nx, ny) = ((size.x / spacing) as usize + 1, (size.y / spacing) as usize + 1);
+        let grid = polyline::SegmentGrid::new(&all);
+        let rows: Vec<usize> = (0..ny).collect();
+        crate::par::map(&rows, |j| {
+            let mut best: Option<(f64, Vec2)> = None;
+            for i in 0..nx {
+                let p = b.min + Vec2::new((i as f64 + 0.5) * spacing, (*j as f64 + 0.5) * spacing);
+                if !polyline::set_contains(outer, p) {
+                    continue;
+                }
+                let d = grid.distance(p);
+                if best.is_none_or(|(w, _)| d > w) {
+                    best = Some((d, p));
+                }
+            }
+            best
+        })
+        .into_iter()
+        .flatten()
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
     /// The loops in cutting order, (level, index): from the boundary inward, each area cut to
     /// its middle before the next is begun (where a ring split in two, one half is finished
     /// first), so the tool is not carried back and forth between them at every ring.
