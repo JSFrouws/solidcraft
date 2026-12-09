@@ -359,7 +359,8 @@ fn infer_emboss_selection(
     let cmd = "solid.emboss";
     let original = s.model.state();
     let ss = original.sketch(sketch).ok_or_else(|| bad(cmd, "the sketch is not evaluated"))?;
-    let regions = solidcraft_doc::select_profiles(ss, profiles).map_err(|e| bad(cmd, e.to_string()))?;
+    // Touching pieces of overlapping shapes are one, as the feature itself takes them.
+    let regions = solidcraft_sketch::merge_regions(&solidcraft_doc::select_profiles(ss, profiles).map_err(|e| bad(cmd, e.to_string()))?);
     let sketch_owner = s.doc.feature(sketch).map(|f| f.component).ok_or_else(|| bad(cmd, "profile sketch no longer exists"))?;
     let d = s.doc.eval(&s.doc.with_design_unit(depth, Kind::Length), Kind::Length).map_err(|e| bad(cmd, e.to_string()))?;
     let world = s.world_state()?;

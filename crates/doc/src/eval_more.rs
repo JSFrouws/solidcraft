@@ -12,7 +12,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
     match &f.kind {
         FeatureKind::Emboss { sketch, profiles, depth, deboss, targets, face } => {
             let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
-            let regions = select_profiles(ss, profiles)?;
+            // Overlapping shapes (letters running into each other, a circle
+            // over a rectangle) split into pieces that touch; they emboss as one, as an extrude
+            // takes them, instead of being refused as touching.
+            let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
             let d = val(vals, depth, Kind::Length)?;
             if !(d > 0.0) {
                 return Err(DocError::Invalid("the emboss depth must be positive".into()));
