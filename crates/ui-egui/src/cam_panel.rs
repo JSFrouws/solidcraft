@@ -39,6 +39,16 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             let op: String = preview.operation.as_ref().map_or_else(|| solidcraft_ui_text::tr_label("no operation").to_string(), |(_, n)| n.clone());
             crate::ui_kit::caption(ui, "Operation", &format!("{op}  ({} / {} moves)", preview.move_index + 1, preview.total_moves));
             crate::ui_kit::caption(ui, "Time", &format!("{:.0} s / {:.0} s", preview.time_s, preview.total_time_s));
+            // The depth check (`cam.simulate` reports the same moves): drawn red on the path.
+            if !preview.over_depth.is_empty() {
+                let count = preview.over_depth.len().to_string();
+                let depth = format!("{:.1}", preview.over_depth_max_mm);
+                crate::ui_kit::warning_caption(
+                    ui,
+                    "Operation",
+                    &solidcraft_ui_text::format("cam.sim_over_depth", &[("count", &count), ("depth", &depth)]),
+                );
+            }
             ui.add_space(t.space_8);
             let mut progress = pb.progress;
             let resp = crate::ui_kit::slider(

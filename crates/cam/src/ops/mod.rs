@@ -565,6 +565,27 @@ impl OpKind {
         }
     }
 
+    /// The most material the kind is meant to take in one Z step (mm), for kinds that cut in
+    /// Z levels: the simulation's depth check ([`crate::simulate::over_depth`]) holds their
+    /// moves to it. `None` for kinds without one (finishing along the surface, drilling,
+    /// multi-axis and turning).
+    pub fn stepdown(&self) -> Option<f64> {
+        match self {
+            OpKind::Face { stepdown, .. }
+            | OpKind::Pocket2d { stepdown, .. }
+            | OpKind::Adaptive2d { stepdown, .. }
+            | OpKind::Contour2d { stepdown, .. }
+            | OpKind::Slot { stepdown, .. }
+            | OpKind::Trace { stepdown, .. }
+            | OpKind::Engrave { stepdown, .. }
+            | OpKind::Circular { stepdown, .. }
+            | OpKind::Pocket3d { stepdown, .. }
+            | OpKind::Contour3d { stepdown, .. }
+            | OpKind::Adaptive3d { stepdown, .. } => Some(*stepdown).filter(|s| s.is_finite() && *s > 0.0),
+            _ => None,
+        }
+    }
+
     /// Whether the kind machines an area bounded by [`crate::boundary`].
     pub fn uses_boundary(&self) -> bool {
         matches!(

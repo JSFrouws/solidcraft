@@ -387,6 +387,43 @@ fn over_depth_finds_a_cut_deeper_than_the_stepdown() {
     assert!(crate::simulate::over_depth(&stock, &ops, &[Some(3.0)], 1.1, 0.1).is_empty());
 }
 
+#[test]
+fn the_simulation_report_counts_over_deep_moves_and_names_the_deepest() {
+    // The seeded 3 mm pass of a 1 mm stepdown program: the report counts it, names its
+    // operation and move, and its notice warns with `over_depth`; a clean report says zero.
+    use crate::simulate::{OVER_DEPTH_FACTOR, OVER_DEPTH_MIN_WIDTH, SimulationReport, over_depth};
+    let shape = StockShape::Box { min: Vec3::new(0.0, 0.0, -10.0), max: Vec3::new(40.0, 20.0, 0.0) };
+    let stock = StockMap::new(&shape, 0.2).unwrap();
+    let mut tp = Toolpath::new();
+    tp.rapid(Vec3::new(-5.0, 5.0, 5.0)).unwrap();
+    tp.cut(Vec3::new(-5.0, 5.0, -1.0), 500.0).unwrap();
+    tp.cut(Vec3::new(45.0, 5.0, -1.0), 500.0).unwrap();
+    tp.rapid(Vec3::new(45.0, 5.0, 5.0)).unwrap();
+    tp.rapid(Vec3::new(-5.0, 15.0, 5.0)).unwrap();
+    tp.cut(Vec3::new(-5.0, 15.0, -3.0), 500.0).unwrap();
+    tp.cut(Vec3::new(45.0, 15.0, -3.0), 500.0).unwrap();
+    let ops = [SimOperation { id: 7, name: "rough".into(), tool: flat(6.0), toolpath: std::sync::Arc::new(tp) }];
+    let steps = [Some(1.0)];
+    let found = over_depth(&stock, &ops, &steps, OVER_DEPTH_FACTOR, OVER_DEPTH_MIN_WIDTH);
+    let mut rep = SimulationReport::default();
+    rep.set_over_depth(&found, &ops, &steps, None);
+    assert_eq!(rep.over_depth_moves, 1, "{found:?}");
+    let w = rep.over_depth_worst.clone().unwrap();
+    assert_eq!((w.operation, w.operation_name.as_str(), w.move_index), (7, "rough", 6), "{w:?}");
+    assert!((w.depth_mm - 3.0).abs() < 1e-6 && w.width_mm > 2.0 && w.stepdown_mm == 1.0, "{w:?}");
+    let n = rep.notice().to_json();
+    assert_eq!(n["values"]["over_depth_moves"], 1, "{n}");
+    let issue = n["issues"].as_array().and_then(|i| i.iter().find(|x| x["code"] == "over_depth")).cloned().unwrap();
+    assert_eq!(issue["severity"], "warning", "{issue}");
+    assert_eq!(issue["suggestion"]["move"], 6, "{issue}");
+    // A per-operation report for another operation, and a clean one, count nothing.
+    rep.set_over_depth(&found, &ops, &steps, Some(1));
+    assert_eq!((rep.over_depth_moves, rep.over_depth_worst.is_none()), (0, true));
+    let n = SimulationReport::default().notice().to_json();
+    assert_eq!(n["values"]["over_depth_moves"], 0, "{n}");
+    assert!(n["issues"].as_array().is_none_or(|i| i.iter().all(|x| x["code"] != "over_depth")), "{n}");
+}
+
 /// A bumpy 80 × 60 mm terrain from `seed` (ten bumps and dips up to 15 mm, a 1 mm mesh) and
 /// the tolerance to rough it at, as the fuzzing that found the over-deep cuts made them.
 fn bumpy_terrain(seed: u64) -> (DropMesh, f64) {

@@ -894,6 +894,63 @@ fn the_simulation_reports_a_surface_left_uncut_above_the_bottom_height() {
 }
 
 #[test]
+fn the_simulation_reports_moves_cut_deeper_than_the_stepdown() {
+    // An outside profile at a 1 mm stepdown around the block, in stock 10 mm wider on every
+    // side. Started at the stock's top it takes 1 mm a level: nothing is too deep. Started 4 mm
+    // below the top, its first level takes 5 mm at once with the whole tool in the stock: the
+    // report counts those moves, names the deepest and warns, and the view marks the same moves.
+    let job = |top: f64| {
+        let mut s = block();
+        let tool = add_flat(&mut s, 6.0);
+        let stock = json!({"mode": "relative_box", "x_neg": 10, "x_pos": 10, "y_neg": 10, "y_pos": 10, "z_pos": 0});
+        let setup = run(&mut s, "cam.setup.create", json!({"name": "Top", "machine": *TEST_MILL, "stock": stock}))["id"].as_u64().unwrap();
+        let op = run(
+            &mut s,
+            "cam.operation.add",
+            json!({"setup": setup, "type": "contour2d", "tool": tool, "name": "Outside", "side": "outside", "stepdown": 1,
+                   "geometry": {"source": "silhouette"},
+                   "heights": {"top": {"from": "stock_top", "offset": top}, "bottom": {"from": "model_top", "offset": -6}}}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        run(&mut s, "cam.generate", json!({"setup": setup}));
+        let sim = run(&mut s, "cam.simulate", json!({"setup": setup}));
+        let show = run(&mut s, "cam.simulate.show", json!({"setup": setup, "progress": 1.0}));
+        let marked = s.cam.preview.as_ref().map_or(0, |p| p.over_depth.len());
+        (op, sim, show, marked)
+    };
+    let issue = |v: &Value| v["issues"].as_array().and_then(|i| i.iter().find(|x| x["code"] == "over_depth")).cloned();
+
+    let (_, sim, show, marked) = job(0.0);
+    assert_eq!(sim["total"]["over_depth_moves"], 0, "{}", sim["notice"]);
+    assert_eq!(sim["notice"]["values"]["over_depth_moves"], 0, "{}", sim["notice"]);
+    assert!(sim["total"].get("over_depth_worst").is_none(), "{}", sim["total"]);
+    assert!(issue(&sim["notice"]).is_none(), "{}", sim["notice"]);
+    assert_eq!(show["over_depth_moves"], 0, "{show}");
+    assert_eq!(marked, 0);
+
+    let (op, sim, show, marked) = job(-4.0);
+    let n = sim["total"]["over_depth_moves"].as_u64().unwrap();
+    assert!(n > 0, "{}", sim["notice"]);
+    let worst = &sim["total"]["over_depth_worst"];
+    assert_eq!(worst["operation"], op, "{worst}");
+    assert_eq!(worst["operation_name"], "Outside", "{worst}");
+    let depth = worst["depth_mm"].as_f64().unwrap();
+    assert!((depth - 5.0).abs() < 0.3, "the first level takes 5 mm: {worst}");
+    assert!(worst["width_mm"].as_f64().unwrap() > 1.5, "{worst}");
+    assert_eq!(worst["stepdown_mm"], 1.0, "{worst}");
+    let i = issue(&sim["notice"]).expect("an over_depth warning");
+    assert_eq!(i["severity"], "warning", "{i}");
+    assert_eq!(i["suggestion"]["move"], worst["move"], "{i}");
+    // The operation's own report counts the same moves; the view marks them.
+    let per_op = &sim["operations"][0]["report"];
+    assert_eq!(per_op["over_depth_moves"].as_u64(), Some(n), "{per_op}");
+    assert_eq!(show["over_depth_moves"].as_u64(), Some(n), "{show}");
+    assert!(issue(&show["notice"]).is_some(), "{}", show["notice"]);
+    assert_eq!(marked as u64, n);
+}
+
+#[test]
 fn operations_are_parametric_steps_each_depending_on_the_ones_before() {
     let mut s = block();
     let flat = add_flat(&mut s, 6.0);

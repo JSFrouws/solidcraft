@@ -118,6 +118,10 @@ pub struct SimulatorState {
     pub sim: Box<cam::simulate::Simulator>,
     /// The model's Z-map on the simulator's grid, for showing gouges (`None`: no bodies).
     pub model_map: Option<cam::heightmap::HeightMap>,
+    /// The depth check, as `cam.simulate` reports it ([`program_over_depth`]): the over-deep
+    /// moves and the deepest of them.
+    pub over_depth: Vec<cam::simulate::OverDepth>,
+    pub over_depth_worst: Option<cam::simulate::OverDepthWorst>,
 }
 
 /// The simulation at one moment, in design coordinates.
@@ -133,6 +137,13 @@ pub struct CamPreview {
     /// browser's eye hides an operation's lines here too).
     pub path_done: Vec<(u64, Vec<Vec3>)>,
     pub path_todo: Vec<(u64, Vec<Vec3>)>,
+    /// Cutting moves deeper than their operation's stepdown allows (the depth check, the same
+    /// moves `cam.simulate` counts), each with its operation: drawn red over the path.
+    pub over_depth: Vec<(u64, [Vec3; 2])>,
+    /// The deepest of them (mm), for the simulation panel, and how tall the red post drawn over
+    /// each is (mm): a fraction of the stock's size, so a move a few mm long is found from afar.
+    pub over_depth_max_mm: f64,
+    pub over_depth_post_mm: f64,
     pub tip: Vec3,
     pub axis: Vec3,
     pub progress: f64,
@@ -306,7 +317,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo(),
     CommandSpec::new("cam.simulate", "Simulate", simulate).at("MANUFACTURE", "TOOLPATHS")
         .icon("cam")
-        .params("setup?: id (default the only setup); tolerance? (0.05): sweeps the generated toolpaths through a Z-map of the stock: material removed, rest material above the model, gouges, rapids through stock, shank, holder and fixture collisions, per operation and in total")
+        .params("setup?: id (default the only setup); tolerance? (0.05): sweeps the generated toolpaths through a Z-map of the stock: material removed, rest material above the model, gouges, rapids through stock, shank, holder and fixture collisions, and cutting moves deeper than 110 % of their operation's stepdown (over_depth_moves, over_depth_worst with operation, move, depth and width; an over_depth issue), per operation and in total")
         .noundo(),
     CommandSpec::new("cam.post", "Post Process", post).at("MANUFACTURE", "TOOLPATHS")
         .icon("export")
@@ -314,7 +325,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo(),
     CommandSpec::new("cam.simulate.show", "Show Simulation", simulate_show).at("MANUFACTURE", "TOOLPATHS")
         .icon("play")
-        .params("setup?: id (default the only setup); progress?: 0..1 of the program's time | time_s? | operation?: id with move?: index | step?: moves to advance from where the simulation stands; cell? (mm, default by the stock size); show_model?: bool (default false: the stock stands in for the bodies); show_path?: bool (default true; false shows the stock's surface alone): sweeps the stock to that moment and shows it in the viewport with the tool where it is and the path so far. Returns where it stands (progress, time_s, operation, move, tip, axis) and the stock volume. cam.simulate.hide ends it")
+        .params("setup?: id (default the only setup); progress?: 0..1 of the program's time | time_s? | operation?: id with move?: index | step?: moves to advance from where the simulation stands; cell? (mm, default by the stock size); show_model?: bool (default false: the stock stands in for the bodies); show_path?: bool (default true; false shows the stock's surface alone): sweeps the stock to that moment and shows it in the viewport with the tool where it is and the path so far. Returns where it stands (progress, time_s, operation, move, tip, axis), the stock volume and the depth check (over_depth_moves, over_depth_worst; those moves are drawn red on the path). cam.simulate.hide ends it")
         .noundo(),
     CommandSpec::new("cam.simulate.hide", "Hide Simulation", simulate_hide).icon("play").params("ends the simulation preview").noundo(),
     CommandSpec::new("cam.post.list", "Post Processors", post_list).icon("export").params("lists the post processors").noundo(),
@@ -2606,6 +2617,9 @@ fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let model_map = cam::simulate::model_map(&model, &stock.map, shape.bounds().min.z - 1.0);
     let initial = stock.volume();
+    // The depth check replays the whole program on the starting stock first.
+    let (program, _, _) = sim_program(s, &st)?;
+    let (over_depth, steps) = program_over_depth(&st, &program, &stock);
     // What the setup starts from: a surface is uncut only where its operations came down.
     let start_z = stock.map.z.clone();
     let mut ops_out = Vec::new();
@@ -2617,8 +2631,11 @@ fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         };
         let Some(tool) = s.doc.manufacture.tools.get(op.tool) else { continue };
-        let rep = cam::simulate::simulate(&mut stock, tool, &g.toolpath, None, Some(&model_map), Some(&model), fixture.as_ref(), tol)
+        let mut rep = cam::simulate::simulate(&mut stock, tool, &g.toolpath, None, Some(&model_map), Some(&model), fixture.as_ref(), tol)
             .map_err(|e| engine_err(cmd, e))?;
+        if let Some(k) = program.iter().position(|o| o.id == op.id) {
+            rep.set_over_depth(&over_depth, &program, &steps, Some(k));
+        }
         total.removed_volume_mm3 += rep.removed_volume_mm3;
         total.rapid_collisions += rep.rapid_collisions;
         total.shank_collisions += rep.shank_collisions;
@@ -2653,6 +2670,7 @@ fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
     (total.uncut_area_mm2, total.uncut_at) = cam::simulate::uncut(&stock, &start_z, &model_map, tol);
     total.gouge_cells = final_rep.gouge_cells;
     total.gouge_max_mm = final_rep.gouge_max_mm;
+    total.set_over_depth(&over_depth, &program, &steps, None);
     let mut notice = total.notice();
     notice.value("initial_stock_mm3", r3(initial));
     if let Ok(Some(prev)) = previous_setup(s, &st) {
@@ -2749,6 +2767,20 @@ fn post(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
+/// The depth check over a setup's program (`cam.simulate` and the simulation view): each
+/// cutting move replayed on `stock`, as it stands before the move, against its operation's
+/// stepdown ([`cam::simulate::over_depth`]). Returns the over-deep moves and the stepdown of
+/// each operation of `program` (`None`: the kind has none and is not checked).
+fn program_over_depth(
+    st: &Setup,
+    program: &[cam::simulate::SimOperation],
+    stock: &cam::simulate::StockMap,
+) -> (Vec<cam::simulate::OverDepth>, Vec<Option<f64>>) {
+    let steps: Vec<Option<f64>> = program.iter().map(|o| st.operations.iter().find(|x| x.id == o.id).and_then(|x| x.kind.stepdown())).collect();
+    let found = cam::simulate::over_depth(stock, program, &steps, cam::simulate::OVER_DEPTH_FACTOR, cam::simulate::OVER_DEPTH_MIN_WIDTH);
+    (found, steps)
+}
+
 /// The setup's program for the simulator: enabled, generated operations in order.
 fn sim_program(s: &Session, st: &Setup) -> Result<(Vec<cam::simulate::SimOperation>, Vec<(u64, usize)>, Vec<u64>)> {
     let mut ops = Vec::new();
@@ -2815,8 +2847,13 @@ fn simulate_show(s: &mut Session, p: &Value) -> Result<Value> {
             let model = cam::dropcutter::DropMesh::from_meshes(meshes.iter().map(|(_, m)| transform_mesh(m, to_wcs)).collect::<Vec<_>>().iter());
             cam::simulate::model_map(&model, &stock.map, floor)
         });
+        // The depth check on the stock `cam.simulate` uses (its grid, not the view's), so the
+        // view marks exactly the moves the report counts.
+        let (_, report_stock, _) = start_stock(s, &st, None, 0.05).map_err(|e| bad(cmd, e.to_string()))?;
+        let (over_depth, steps) = program_over_depth(&st, &ops, &report_stock);
+        let over_depth_worst = cam::simulate::OverDepthWorst::of(&over_depth, &ops, &steps);
         let sim = cam::simulate::Simulator::with_stock(shape, stock, ops, st.machine.rapid_feed).map_err(|e| engine_err(cmd, e))?;
-        s.cam.simulator = Some(SimulatorState { setup: id, stamp, sim: Box::new(sim), model_map });
+        s.cam.simulator = Some(SimulatorState { setup: id, stamp, sim: Box::new(sim), model_map, over_depth, over_depth_worst });
     }
     let Some(state) = s.cam.simulator.as_mut() else { return Err(EngineError::Other("simulator missing".into())) };
     let sim = &mut state.sim;
@@ -2917,6 +2954,9 @@ fn simulate_show(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let show_path = bool_(p, "show_path").unwrap_or(true);
+    let over_depth: Vec<(u64, [Vec3; 2])> =
+        state.over_depth.iter().filter_map(|o| Some((sim.operations.get(o.operation)?.id, [to_design(o.from), to_design(o.to)]))).collect();
+    let over_depth_worst = state.over_depth_worst.clone();
     let op_now = sim.operations.get(cursor.operation).map(|o| (o.id, o.name.clone()));
     let tip = to_design(sim.tip);
     let axis = wcs.dir_to_world(sim.axis);
@@ -2933,6 +2973,9 @@ fn simulate_show(s: &mut Session, p: &Value) -> Result<Value> {
         tool: Arc::new(tool_mesh),
         path_done: if show_path { done } else { Vec::new() },
         path_todo: if show_path { todo } else { Vec::new() },
+        over_depth_max_mm: over_depth_worst.as_ref().map_or(0.0, |w| w.depth_mm),
+        over_depth_post_mm: (sim.stock.map.nx.max(sim.stock.map.ny) as f64 * sim.stock.map.cell * 0.2).max(5.0),
+        over_depth: over_depth.clone(),
         tip,
         axis,
         progress: sim.progress(),
@@ -2963,6 +3006,10 @@ fn simulate_show(s: &mut Session, p: &Value) -> Result<Value> {
     if gouge_cells > 0 {
         notice.issue(Issue::error("gouge", format!("{gouge_cells} cells are cut below the model so far: shown in red on the stock")));
     }
+    notice.value("over_depth_moves", over_depth.len());
+    if let Some(w) = &over_depth_worst {
+        notice.issue(w.issue(over_depth.len()));
+    }
     if !missing.is_empty() {
         notice.issue(
             Issue::warning("not_generated", format!("{} operation(s) are not in the simulation: no toolpath yet", missing.len()))
@@ -2974,6 +3021,7 @@ fn simulate_show(s: &mut Session, p: &Value) -> Result<Value> {
         "operation": op_now.as_ref().map(|(i, _)| *i), "operation_name": op_now.as_ref().map(|(_, n)| n.clone()),
         "move": cursor.move_index, "moves_in_operation": sim.operations.get(cursor.operation).map_or(0, |o| o.toolpath.len()), "total_moves": sim.total_moves,
         "tip": tip, "axis": axis, "stock_volume_mm3": r3(stock_volume), "stock_triangles": triangles,
+        "over_depth_moves": over_depth.len(), "over_depth_worst": over_depth_worst,
         "notice": notice.to_json(), "hint": "screenshot shows the stock and the tool; cam.simulate.show again with a new progress, or step: n, moves on",
     }))
 }

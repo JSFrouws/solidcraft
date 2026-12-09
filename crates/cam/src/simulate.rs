@@ -428,6 +428,76 @@ pub struct SimulationReport {
     /// The device that swept the stock when the (opt-in) GPU did; `None` on the CPU.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accelerator: Option<String>,
+    /// Cutting moves that take more than [`OVER_DEPTH_FACTOR`] × their operation's stepdown at
+    /// once ([`over_depth`]), and the deepest of them. Left at zero by [`simulate`] itself: set
+    /// with [`SimulationReport::set_over_depth`] from a replay of the whole program.
+    #[serde(default)]
+    pub over_depth_moves: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over_depth_worst: Option<OverDepthWorst>,
+}
+
+/// The depth check: a cutting move counts as too deep when it takes more than this multiple of
+/// its operation's stepdown at once...
+pub const OVER_DEPTH_FACTOR: f64 = 1.1;
+/// ...with the material deeper than that reaching at least this fraction of the tool's diameter
+/// into the tool (a sliver off a wall does not count).
+pub const OVER_DEPTH_MIN_WIDTH: f64 = 0.25;
+
+/// The deepest over-deep move of a program ([`over_depth`]), named for the report.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OverDepthWorst {
+    /// The operation's id and name, and the move's index in its toolpath (as
+    /// `cam.simulate.show` takes it).
+    pub operation: u64,
+    pub operation_name: String,
+    #[serde(rename = "move")]
+    pub move_index: usize,
+    /// Where the move ends (tool tip, WCS).
+    pub at: Vec3,
+    /// How deep it cuts (mm), how far into the tool the material deeper than the limit reaches
+    /// (mm), and the operation's stepdown (mm).
+    pub depth_mm: f64,
+    pub width_mm: f64,
+    pub stepdown_mm: f64,
+}
+
+impl OverDepthWorst {
+    /// The deepest of `found` (from [`over_depth`] on `operations` with `steps`), if any.
+    pub fn of(found: &[OverDepth], operations: &[SimOperation], steps: &[Option<f64>]) -> Option<Self> {
+        let w = found.iter().max_by(|a, b| a.depth.total_cmp(&b.depth))?;
+        let op = operations.get(w.operation)?;
+        Some(Self {
+            operation: op.id,
+            operation_name: op.name.clone(),
+            move_index: w.move_index,
+            at: w.to,
+            depth_mm: w.depth,
+            width_mm: w.width,
+            stepdown_mm: steps.get(w.operation).copied().flatten().unwrap_or(0.0),
+        })
+    }
+
+    /// The `over_depth` warning for `moves` over-deep moves, this the deepest.
+    pub fn issue(&self, moves: usize) -> Issue {
+        Issue::warning(
+            "over_depth",
+            format!(
+                "{moves} cutting move(s) take more than {:.0} % of their operation's stepdown at once; the deepest, in {}, move {}, cuts {:.2} mm deep with a {:.2} mm stepdown, {:.2} mm into the tool, ending at x {:.2}, y {:.2}, z {:.2}",
+                OVER_DEPTH_FACTOR * 100.0,
+                self.operation_name,
+                self.move_index,
+                self.depth_mm,
+                self.stepdown_mm,
+                self.width_mm,
+                self.at.x,
+                self.at.y,
+                self.at.z
+            ),
+        )
+        .limit(r3(self.depth_mm))
+        .suggest(serde_json::json!({"command": "cam.simulate.show", "operation": self.operation, "move": self.move_index}))
+    }
 }
 
 /// Material left on the part higher than this (mm) counts as uncut, not as finishing stock.
@@ -801,7 +871,20 @@ impl SimulationReport {
         if self.fixture_collisions > 0 {
             n.issue(Issue::error("fixture_collision", format!("the tool meets a fixture on {} moves", self.fixture_collisions)));
         }
+        n.value("over_depth_moves", self.over_depth_moves);
+        if let Some(w) = &self.over_depth_worst {
+            n.value("over_depth_max_mm", r3(w.depth_mm));
+            n.issue(w.issue(self.over_depth_moves));
+        }
         n
+    }
+
+    /// Records the depth check's findings: `found` from [`over_depth`] on `operations` with
+    /// `steps`, counting only those of operation `only` when given (a per-operation report).
+    pub fn set_over_depth(&mut self, found: &[OverDepth], operations: &[SimOperation], steps: &[Option<f64>], only: Option<usize>) {
+        let mine: Vec<OverDepth> = found.iter().filter(|o| only.is_none_or(|k| o.operation == k)).copied().collect();
+        self.over_depth_moves = mine.len();
+        self.over_depth_worst = OverDepthWorst::of(&mine, operations, steps);
     }
 }
 

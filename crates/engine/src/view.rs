@@ -1125,6 +1125,13 @@ fn build_scene(
         for (_, pl) in pv.path_todo.iter().filter(|(op, _)| !s.cam.hidden.contains(op)) {
             sc.lines.push(SceneLine { points: pl.clone(), color: Rgb(120, 120, 128), width: 1.0, on_top: false, alpha: 1.0 });
         }
+        // The depth check: moves cut deeper than their stepdown allows, red like gouges, with a
+        // red post standing over where each ends so they are found from afar.
+        let red = Rgb(222, 52, 52);
+        for (_, [a, b]) in pv.over_depth.iter().filter(|(op, _)| !s.cam.hidden.contains(op)) {
+            sc.lines.push(SceneLine { points: vec![*a, *b], color: red, width: 3.0, on_top: true, alpha: 1.0 });
+            sc.lines.push(SceneLine { points: vec![*b, *b + pv.axis * pv.over_depth_post_mm], color: red, width: 2.0, on_top: true, alpha: 1.0 });
+        }
     }
     for ss in &st.sketches {
         let active = s.active_sketch == Some(ss.feature);
