@@ -35,7 +35,9 @@ in, the computed numbers out, and a **notice** on every result (`status`, `info`
   `rails` (two curves, for flow).
 - **Heights**: clearance, retract, feed, top and bottom, each `{from, offset}` with `from` one
   of `stock_top`, `stock_bottom`, `model_top`, `model_bottom`, `origin`, `absolute`, or a number
-  (absolute). A 2D pocket on picked faces ends at the face.
+  (absolute). A 2D pocket on picked faces ends at the face. Face ends at `model_top` unless the
+  call gives a bottom; a Face that ends lower is warned about (`face_below_model_top`), since it
+  cuts into the part across the whole stock.
 - **Linking**: ramp (`plunge`, `helix`, `zigzag`, `profile` with angle and helix diameter),
   lead-in and lead-out arcs, stay-down distance, minimum retract.
 

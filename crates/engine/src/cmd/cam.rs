@@ -961,6 +961,9 @@ const COMMON_KEYS: &[&str] = &[
 ];
 
 /// Builds an operation from params over `base` (an existing operation's JSON, or the defaults).
+/// Where a new Face operation ends: the model's top.
+const FACE_BOTTOM: cam::linking::Height = cam::linking::Height::new(cam::linking::HeightRef::ModelTop, 0.0);
+
 fn operation_from(p: &Value, cmd: &str, base: Value, setup: &Setup, tools: &cam::tool::ToolLibrary) -> Result<(Operation, Vec<Issue>)> {
     let mut v = base;
     // Kind: `type` plus every non-common key.
@@ -1005,6 +1008,7 @@ fn operation_from(p: &Value, cmd: &str, base: Value, setup: &Setup, tools: &cam:
         return Err(bad(cmd, format!("unknown operation type `{ty}`; did you mean `{near}`? (cam.operation.kinds lists them)")));
     }
     // Start the kind from its defaults when the type changes, else from the existing fields.
+    let was_face = v.get("type").and_then(Value::as_str) == Some("face");
     if v.get("type").and_then(Value::as_str) != Some(ty.as_str()) {
         let defaults: OpKind = serde_json::from_value(json!({"type": ty})).map_err(|e| bad(cmd, format!("{ty}: {e}")))?;
         let dv = serde_json::to_value(&defaults).unwrap_or(Value::Null);
@@ -1018,6 +1022,18 @@ fn operation_from(p: &Value, cmd: &str, base: Value, setup: &Setup, tools: &cam:
                 vo.insert(k.clone(), val.clone());
             }
         }
+        // Facing skims the top: a new Face ends at the model's top unless the call says
+        // otherwise (the general default, the model's bottom, faced the whole part away).
+        // Leaving Face puts the general default back.
+        let face_bottom = serde_json::to_value(FACE_BOTTOM).unwrap_or(Value::Null);
+        let general_bottom = serde_json::to_value(cam::linking::Heights::default().bottom).unwrap_or(Value::Null);
+        let mut h = v.get("heights").cloned().unwrap_or_else(|| serde_json::to_value(cam::linking::Heights::default()).unwrap_or(Value::Null));
+        if ty == "face" {
+            h["bottom"] = face_bottom;
+        } else if was_face && h.get("bottom") == Some(&face_bottom) {
+            h["bottom"] = general_bottom;
+        }
+        v["heights"] = h;
     }
     let mut issues = Vec::new();
     // Known keys of this kind.
@@ -1676,7 +1692,9 @@ fn operation_kinds(_s: &mut Session, p: &Value) -> Result<Value> {
 
 fn kind_description(name: &str) -> &'static str {
     match name {
-        "face" => "clears the top of the stock with parallel passes (geometry: stock or loops)",
+        "face" => {
+            "clears the top of the stock with parallel passes down to the model's top unless heights.bottom says otherwise (geometry: stock or loops)"
+        }
         "pocket2d" => "contour-parallel pocketing of closed loops; inner loops are islands (geometry: sketch, faces or loops)",
         "adaptive2d" => "engagement-controlled clearing: inside-out rings at the optimal load with trochoids where the cut would be full width",
         "contour2d" => "profiling along loops with the tool outside, inside or on them; roughing and finishing passes, tabs",
@@ -2086,6 +2104,20 @@ fn prepare_one(
         // The floor of a picked face is where the cut ends; the selection's top is the stock top.
         heights.bottom = fz;
         notice.value("bottom_from_face_mm", r3(fz));
+    }
+    // Facing covers the whole stock at every level: below the model's top it cuts into the part
+    // (designs saved before Face defaulted to the model's top end at the model's bottom).
+    if matches!(op.kind, OpKind::Face { .. }) && !model_bounds_op.is_empty() && heights.bottom < model_z.1 - 1e-6 {
+        notice.issue(
+            Issue::warning(
+                "face_below_model_top",
+                format!(
+                    "this Face ends {:.2} mm below the model's top, so it cuts into the part across the whole stock; facing usually ends at the model's top",
+                    model_z.1 - heights.bottom
+                ),
+            )
+            .suggest(json!({"command": "cam.operation.set", "operation": op.id, "heights": {"bottom": {"from": "model_top", "offset": 0}}})),
+        );
     }
     Ok(Prepared {
         op: op.clone(),

@@ -1611,3 +1611,38 @@ fn the_example_shop_library_adds_every_tool_with_its_number() {
     // Size and shape only: no tool presets speeds or feeds.
     assert_eq!(tools.iter().filter(|t| t.get("feeds").is_some()).count(), 0);
 }
+
+#[test]
+fn face_with_no_heights_stops_at_the_model_top() {
+    // The general default bottom (the model's bottom) faced the whole part away: a Face given no
+    // heights cut 11 levels from the stock top down to z = 0 on this 10 mm block.
+    let mut s = block();
+    let flat = add_flat(&mut s, 6.0);
+    let stock = json!({"mode": "relative_box", "x_neg": 2, "x_pos": 2, "y_neg": 2, "y_pos": 2, "z_pos": 1});
+    run(&mut s, "cam.setup.create", json!({"name": "Top", "machine": TEST_MILL.clone(), "stock": stock}));
+    let op = run(&mut s, "cam.operation.face", json!({"tool": flat, "stepover": 4, "stepdown": 1}));
+    assert_eq!(op["heights"]["bottom"], json!({"from": "model_top", "offset": 0.0}), "{op}");
+    let id = op["id"].as_u64().unwrap();
+    let g = run(&mut s, "cam.generate", json!({}));
+    let face = &g["setups"][0]["operations"][0];
+    assert!(face["notice"]["issues"].as_array().unwrap().iter().all(|i| i["code"] != "face_below_model_top"), "{face}");
+    let tp = run(&mut s, "cam.toolpath", json!({"operation": id, "limit": 100000}));
+    assert!((tp["bounds"]["min"][2].as_f64().unwrap() - 10.0).abs() < 1e-6, "{}", tp["bounds"]);
+    // Asked for, a deeper Face still goes deeper, with a warning that says what it does.
+    run(&mut s, "cam.operation.set", json!({"operation": id, "heights": {"bottom": {"from": "model_bottom", "offset": 0}}}));
+    let g = run(&mut s, "cam.generate", json!({}));
+    let face = &g["setups"][0]["operations"][0];
+    let warned = face["notice"]["issues"].as_array().unwrap().iter().any(|i| i["code"] == "face_below_model_top" && i["severity"] == "warning");
+    assert!(warned, "{face}");
+    // Leaving Face puts the general default back; other changes of type keep the bottom; coming
+    // back to Face sets the model's top again.
+    run(&mut s, "cam.operation.set", json!({"operation": id, "heights": {"bottom": {"from": "model_top", "offset": 0}}}));
+    let pocket = run(&mut s, "cam.operation.set", json!({"operation": id, "type": "pocket2d"}));
+    assert_eq!(pocket["heights"]["bottom"], json!({"from": "model_bottom", "offset": 0.0}), "{pocket}");
+    let pocket = run(&mut s, "cam.operation.set", json!({"operation": id, "heights": {"bottom": {"from": "model_top", "offset": 0}}}));
+    assert_eq!(pocket["heights"]["bottom"]["from"], "model_top");
+    let adaptive = run(&mut s, "cam.operation.set", json!({"operation": id, "type": "adaptive2d"}));
+    assert_eq!(adaptive["heights"]["bottom"], json!({"from": "model_top", "offset": 0.0}), "an explicit bottom is kept: {adaptive}");
+    let face = run(&mut s, "cam.operation.set", json!({"operation": id, "type": "face"}));
+    assert_eq!(face["heights"]["bottom"], json!({"from": "model_top", "offset": 0.0}), "{face}");
+}
