@@ -247,9 +247,11 @@ fn pocket3d(
     };
     let adaptive = matches!(motion, LevelMotion::Adaptive { .. });
     let mut trochoids = 0usize;
+    let mut rounded_smaller = 0usize;
     let mut level = |tp: &mut Toolpath, lk: &Linker, region: &[Poly], z: f64, from_z: f64| -> Result<usize> {
         if adaptive {
-            let smoothed = round_corners(region, min_r, stepover, ctx.tolerance)?;
+            let (smoothed, reduced) = round_corners(region, min_r, stepover, ctx.tolerance)?;
+            rounded_smaller += reduced;
             let (r, t) = adaptive_level(tp, lk, region, &smoothed, z, stepover, direction, from_z, ctx.tolerance)?;
             trochoids += t;
             Ok(r)
@@ -349,18 +351,34 @@ fn pocket3d(
             // tool's edge, and a bite narrower than that is no deeper cut worth a detour.
             None => stock_in_frame(ctx, (tool.radius() / 4.0).max(ctx.tolerance))?,
         };
-        let g = crate::linking::guard_links_and_entries(&mut tp, &lk, &mut stock, stepdown)?;
-        if g.links_lifted > 0 {
-            notice.value("links_lifted", g.links_lifted);
-        }
-        if g.entries_ramped > 0 {
-            notice.value("entries_ramped", g.entries_ramped);
-        }
-        if g.entries_plunged > 0 {
+        // The check sees material from a cell and a half inside the tool's edge: with cells
+        // coarser than half the radius it would see too little to go by.
+        if stock.map.cell > tool.radius() * 0.5 {
             notice.issue(Issue::warning(
-                "deep_plunge",
-                format!("{} entries plunge through more than the stepdown of uncut material with no pass to ramp along", g.entries_plunged),
+                "links_unchecked",
+                format!(
+                    "links and entries were not checked against standing stock: the stock map's {:.2} mm cells are too coarse for this tool",
+                    stock.map.cell
+                ),
             ));
+        } else {
+            let g = crate::linking::guard_links_and_entries(&mut tp, &lk, &mut stock, stepdown)?;
+            if g.links_lifted > 0 {
+                notice.value("links_lifted", g.links_lifted);
+            }
+            if g.entries_ramped > 0 {
+                notice.value("entries_ramped", g.entries_ramped);
+            }
+            if g.entries_plunged > 0 {
+                notice.issue(Issue::warning(
+                    "deep_plunge",
+                    format!("{} entries plunge through more than the stepdown of uncut material with no pass to ramp along", g.entries_plunged),
+                ));
+            }
+        }
+        if rounded_smaller > 0 {
+            // Rounding at the full radius would have dropped a thin part of these areas.
+            notice.value("areas_rounded_smaller", rounded_smaller);
         }
     }
     lk.retract_clearance(&mut tp)?;

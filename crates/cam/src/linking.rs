@@ -586,7 +586,8 @@ pub fn guard_links_and_entries(tp: &mut Toolpath, lk: &Linker, stock: &mut crate
             continue;
         };
         let link = m.kind == MoveKind::Link && level(a, m.to) && !same_xy(a, m.to);
-        let entry = matches!(m.kind, MoveKind::Plunge | MoveKind::Link) && same_xy(a, m.to) && m.to.z < a.z - 1e-9;
+        // A helix or a ramp starts with a straight move down to the level above: an entry too.
+        let entry = matches!(m.kind, MoveKind::Plunge | MoveKind::Link | MoveKind::Ramp) && same_xy(a, m.to) && m.to.z < a.z - 1e-9;
         if !(link || entry) {
             if m.kind != MoveKind::Rapid {
                 cuts.add(a, m.to);
@@ -613,17 +614,33 @@ pub fn guard_links_and_entries(tp: &mut Toolpath, lk: &Linker, stock: &mut crate
         }
         // Going straight down from `from` to `m.to`.
         let depth = cuts.depth(stock, tool, from, m.to, stepdown);
-        let track = ramp_tan.map(|t| entry_track(&moves[i + 1..], m.to, stepdown / (2.0 * t) * 0.9)).unwrap_or_default();
+        let deep = depth > stepdown * 1.1 + tol;
+        let track = match ramp_tan {
+            Some(t) if deep => entry_track(moves.get(i + 1..).unwrap_or_default(), m.to, stepdown / (2.0 * t) * 0.9),
+            _ => Vec::new(),
+        };
         let track_len: f64 = track.windows(2).map(|w| w[0].dist(w[1])).sum();
+        // The ramp starts above the material along all of its track, not only where it began
+        // to go down: the stock can stand higher a little way along.
+        let mut high = depth;
+        if track_len >= tool.radius() {
+            for w in track.windows(2) {
+                let (p, q) = (Vec3::new(w[0].x, w[0].y, m.to.z), Vec3::new(w[1].x, w[1].y, m.to.z));
+                high = high.max(cuts.depth(stock, tool, p, q, stepdown));
+            }
+        }
         // Laps needed (an even number, so the ramp ends where the pass starts).
-        let laps = ramp_tan.map_or(f64::INFINITY, |t| ((depth + tol) / (track_len * t) / 2.0).ceil().max(1.0) * 2.0);
+        let laps = ramp_tan.map_or(f64::INFINITY, |t| ((high + tol) / (track_len * t) / 2.0).ceil().max(1.0) * 2.0);
         match ramp_tan {
-            Some(_) if depth > stepdown * 1.1 + tol && track_len >= tool.radius() && laps <= MAX_RAMP_LAPS => {
-                // Down through the air to just above the material, then a ramp along the track
-                // and back, an even number of laps so it ends where the pass starts.
-                let top = (m.to.z + depth + tol).min(from.z);
+            Some(_) if deep && track_len >= tool.radius() && laps <= MAX_RAMP_LAPS => {
+                // Down through the air to just above the material (or up to it, after a lift
+                // lower than the stock along the track), then a ramp along the track and back,
+                // an even number of laps so it ends where the pass starts.
+                let top = m.to.z + high + tol;
                 if top < from.z - 1e-9 {
                     out.push(Move::new(MoveKind::Plunge, Vec3::new(from.x, from.y, top), f.plunge))?;
+                } else if top > from.z + 1e-9 {
+                    out.push(Move::new(MoveKind::Link, Vec3::new(from.x, from.y, top), f.cutting))?;
                 }
                 let drop = top - m.to.z;
                 let total = laps * track_len;
@@ -643,10 +660,10 @@ pub fn guard_links_and_entries(tp: &mut Toolpath, lk: &Linker, stock: &mut crate
                 g.entries_ramped += 1;
             }
             _ => {
-                if depth > stepdown * 1.1 + tol {
+                if deep {
                     g.entries_plunged += 1;
                 }
-                out.push(Move::new(if link { MoveKind::Plunge } else { m.kind }, m.to, if link { f.plunge } else { m.feed }))?;
+                out.push(if link { Move::new(MoveKind::Plunge, m.to, f.plunge) } else { *m })?;
             }
         }
         // The moves that replaced it cut the stock.
@@ -736,14 +753,15 @@ impl Unswept {
     }
 }
 
-/// The XY track a ramp into `start` may run along: the start of the pass that follows (the
-/// moves at `start`'s height after it, up to the first that leaves the level), at most
-/// `length` long, beginning at `start`.
+/// The XY track a ramp into `start` may run along: where the moves after it go (the pass that
+/// follows, or a helix or ramp that goes on down), up to the first rapid or the first that
+/// rises above `start`, at most `length` long, beginning at `start`. Those moves keep the tool
+/// centre where it may be at their height, so above it, where the ramp runs, it may be too.
 fn entry_track(after: &[Move], start: Vec3, length: f64) -> Vec<Vec2> {
     let mut track = vec![Vec2::new(start.x, start.y)];
     let mut left = length;
     for m in after {
-        if m.kind == MoveKind::Rapid || (m.to.z - start.z).abs() > 1e-9 || left <= 0.0 {
+        if m.kind == MoveKind::Rapid || m.to.z > start.z + 1e-9 || left <= 0.0 {
             break;
         }
         let (Some(&last), p) = (track.last(), Vec2::new(m.to.x, m.to.y)) else { break };

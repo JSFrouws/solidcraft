@@ -324,42 +324,49 @@ fn adaptive(
     Ok((tp, notice))
 }
 
-/// The cutter-location region with its inside corners rounded to `min_r` (shrink then grow).
+/// The cutter-location region with its inside corners rounded to `min_r` (shrink then grow),
+/// and how many of its connected areas had to be rounded at less than `min_r`, or not at all.
 /// Shrinking and growing also drops every part of the region narrower than `2 min_r` whole (a
 /// strip between the part and the boundary, a neck between two hills), and the material the
 /// tool would have cut there is left for the level below to take at once. So no edge of the
 /// region may end up farther than `keep` from the rounded region: where one would, each
 /// connected area is rounded on its own, at half the radius at a time, and left sharp when even
-/// a sixteenth of it drops something.
-pub fn round_corners(cl: &[Poly], min_r: f64, keep: f64, tol: f64) -> Result<Vec<Poly>> {
+/// a sixteenth of it drops something (or its offset fails). Rounding a square corner moves it
+/// in by `(√2 - 1) min_r`: `keep` is never less than that, so square corners keep the radius.
+pub fn round_corners(cl: &[Poly], min_r: f64, keep: f64, tol: f64) -> Result<(Vec<Poly>, usize)> {
+    let keep = keep.max(min_r * (std::f64::consts::SQRT_2 - 1.0)) + tol;
     let open = |set: &[Poly], r: f64| -> Result<Vec<Poly>> {
         let inner = offset::offset_set(set, -r, tol)?;
         if inner.is_empty() { Ok(Vec::new()) } else { offset::offset_set(&inner, r, tol) }
     };
     let opened = open(cl, min_r)?;
     if opened.is_empty() {
-        return Ok(cl.to_vec());
+        return Ok((cl.to_vec(), 0));
     }
-    if !edge_left_behind(cl, &opened, keep + tol) {
-        return Ok(opened);
+    if !edge_left_behind(cl, &opened, keep) {
+        return Ok((opened, 0));
     }
     let mut out = Vec::new();
+    let mut reduced = 0;
     for comp in offset::components(cl) {
         let mut r = min_r;
         let mut rounded = None;
         for _ in 0..5 {
             if let Ok(o) = open(&comp, r)
                 && !o.is_empty()
-                && !edge_left_behind(&comp, &o, keep + tol)
+                && !edge_left_behind(&comp, &o, keep)
             {
                 rounded = Some(o);
                 break;
             }
             r *= 0.5;
         }
+        if r < min_r {
+            reduced += 1;
+        }
         out.extend(rounded.unwrap_or(comp));
     }
-    Ok(polyline::normalize_set(&out))
+    Ok((polyline::normalize_set(&out), reduced))
 }
 
 /// Whether a point of `from`'s edges (sampled at `keep / 2`) is farther than `keep` from the

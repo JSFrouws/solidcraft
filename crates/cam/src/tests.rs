@@ -524,6 +524,83 @@ fn links_and_entries_lift_and_ramp_over_uncut_stock() {
 }
 
 #[test]
+fn guarded_ramps_clear_the_stock_along_their_track_and_helix_entries_are_checked() {
+    // Two entries the guard must turn into ramps that keep to a 3 mm stepdown: one where the
+    // stock is lower at the entry than along the pass it ramps on, one that starts a helix by
+    // going straight down through stock left standing above the level it starts from.
+    use crate::linking::{Linker, Linking, guard_links_and_entries};
+    use crate::simulate::over_depth;
+    use crate::toolpath::Move;
+    let tool = flat(8.0);
+    let shape = StockShape::Box { min: Vec3::new(0.0, 0.0, -15.0), max: Vec3::new(40.0, 20.0, 0.0) };
+    let lk = Linker { tool: &tool, heights: heights(0.0, -15.0), linking: Linking::default(), tolerance: 0.01 };
+    let replay = |tp: &Toolpath| {
+        let ops = [SimOperation { id: 1, name: "rough".into(), tool: tool.clone(), toolpath: std::sync::Arc::new(tp.clone()) }];
+        let found = over_depth(&StockMap::new(&shape, 0.25).unwrap(), &ops, &[Some(3.0)], 1.1, 0.0);
+        found.iter().map(|f| tp.moves[f.move_index].kind).filter(|k| *k != MoveKind::Cut).collect::<Vec<_>>()
+    };
+    // 1. A slot to z = -5 ends at x = 14; the entry there goes to z = -10 (5 mm of stock), and
+    // the pass runs on along x into the block, which stands 10 mm above the level.
+    let mut tp = Toolpath::new();
+    tp.rapid(Vec3::new(-6.0, 10.0, 5.0)).unwrap();
+    tp.push(Move::new(MoveKind::Plunge, Vec3::new(-6.0, 10.0, -5.0), 300.0)).unwrap();
+    tp.cut(Vec3::new(14.0, 10.0, -5.0), 1000.0).unwrap();
+    tp.rapid(Vec3::new(14.0, 10.0, 5.0)).unwrap();
+    tp.push(Move::new(MoveKind::Plunge, Vec3::new(14.0, 10.0, -10.0), 300.0)).unwrap();
+    tp.cut(Vec3::new(34.0, 10.0, -10.0), 1000.0).unwrap();
+    let g = guard_links_and_entries(&mut tp, &lk, &mut StockMap::new(&shape, 0.5).unwrap(), 3.0).unwrap();
+    assert_eq!((g.entries_ramped, g.entries_plunged), (1, 0), "{g:?}");
+    assert_eq!(replay(&tp), vec![], "the ramp starts above the block, not at the slot's floor");
+    // 2. A helix about (18, 10) from z = -6 to -9, begun by a straight ramp move down from
+    // above the block to z = -6: through 6 mm of stock no earlier level took.
+    let mut tp = Toolpath::new();
+    tp.rapid(Vec3::new(20.0, 10.0, 5.0)).unwrap();
+    tp.push(Move::new(MoveKind::Ramp, Vec3::new(20.0, 10.0, -6.0), 300.0)).unwrap();
+    let n = 96;
+    for k in 1..=n {
+        let t = k as f64 / n as f64;
+        let a = t * 4.0 * std::f64::consts::TAU;
+        tp.push(Move::new(MoveKind::Ramp, Vec3::new(18.0 + 2.0 * a.cos(), 10.0 + 2.0 * a.sin(), -6.0 - 3.0 * t), 300.0)).unwrap();
+    }
+    tp.cut(Vec3::new(30.0, 10.0, -9.0), 1000.0).unwrap();
+    assert!(replay(&tp).contains(&MoveKind::Ramp), "the unguarded helix entry bites");
+    let g = guard_links_and_entries(&mut tp, &lk, &mut StockMap::new(&shape, 0.5).unwrap(), 3.0).unwrap();
+    assert_eq!((g.entries_ramped, g.entries_plunged), (1, 0), "{g:?}");
+    assert_eq!(replay(&tp), vec![], "the helix is entered by a ramp from above the block");
+}
+
+#[test]
+fn adaptive_corner_rounding_keeps_square_corners_and_thin_necks() {
+    // A square corner moves in by (√2 - 1) r when rounded: it keeps the full radius even at a
+    // small load. A 2 mm neck between two areas would be dropped whole: that area is rounded
+    // smaller instead, keeps the neck, and is counted.
+    use crate::ops::two_d::round_corners;
+    let (min_r, load, tol) = (4.0, 0.5, 0.01);
+    let r = rect(Vec2::new(0.0, 0.0), Vec2::new(30.0, 20.0));
+    let (out, reduced) = round_corners(std::slice::from_ref(&r), min_r, load, tol).unwrap();
+    assert_eq!(reduced, 0);
+    assert!(polyline::set_area(&out) < 600.0 - 2.0, "the corners are rounded");
+    let pts = [
+        (0.0, 0.0),
+        (20.0, 0.0),
+        (20.0, 9.0),
+        (30.0, 9.0),
+        (30.0, 0.0),
+        (50.0, 0.0),
+        (50.0, 20.0),
+        (30.0, 20.0),
+        (30.0, 11.0),
+        (20.0, 11.0),
+        (20.0, 20.0),
+        (0.0, 20.0),
+    ];
+    let neck: Vec<Vec2> = pts.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
+    let (out, reduced) = round_corners(&[neck], min_r, load, tol).unwrap();
+    assert_eq!(reduced, 1);
+    assert!(polyline::set_contains(&out, Vec2::new(25.0, 10.0)), "the neck is kept");
+}
+
+#[test]
 fn the_grid_shrink_agrees_with_the_polygon_offset() {
     // The fallback for outlines the polygon offset cannot stitch: on shapes it can, both give
     // the same region to within a cell (step / 32).
