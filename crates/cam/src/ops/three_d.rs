@@ -74,6 +74,10 @@ struct Surface {
 
 const BLOCKED: f64 = f64::INFINITY;
 
+/// A step in the CL map steeper than this rise per run between neighbouring cells (about 72
+/// degrees) is a cliff, a wall the tool runs down, and is kept out of the slope smoothing.
+const CLIFF_RISE: f64 = 3.0;
+
 impl Surface {
     fn build(ctx: &Context, tool: &crate::tool::Tool) -> Result<Surface> {
         let boundary = ctx.boundary()?;
@@ -104,6 +108,12 @@ impl Surface {
     /// smoothed with a Gaussian of `slope_sigma` over the cells inside the boundary. Blocked
     /// cells take the smoothed value of the cells around them, so interpolation near the
     /// boundary stays finite.
+    ///
+    /// Cliffs are not smoothed: a cell that differs from one of its eight neighbours by more
+    /// than [`CLIFF_RISE`] times their distance (where the tool runs down a wall, the CL map
+    /// drops within a cell or two) keeps the slope of its steepest such step, and is left out
+    /// of the blur. Blurred with the flats on either side, a wall one or two cells wide would
+    /// read as a gentle slope, and a slope limit would drop the waterlines down it.
     fn slope_field(&self) -> HeightMap {
         let m = &self.map;
         let (nx, ny, h) = (m.nx, m.ny, m.cell);
@@ -121,6 +131,37 @@ impl Surface {
                 raw[j * nx + i] = (zx * zx + zy * zy).sqrt().atan().to_degrees();
             }
         }
+        let mut cliff = vec![f64::NAN; m.z.len()];
+        for j in 0..ny {
+            for i in 0..nx {
+                let Some(z0) = m.get(i, j).filter(|z| z.is_finite()) else { continue };
+                let mut steepest = 0.0f64;
+                for (di, dj) in [(-1i64, -1i64), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                    let (ii, jj) = (i as i64 + di, j as i64 + dj);
+                    if ii < 0 || jj < 0 {
+                        continue;
+                    }
+                    let Some(z1) = m.get(ii as usize, jj as usize).filter(|z| z.is_finite()) else { continue };
+                    let run = h * ((di * di + dj * dj) as f64).sqrt();
+                    let rise = (z1 - z0).abs() / run;
+                    if rise > CLIFF_RISE {
+                        steepest = steepest.max(rise);
+                    }
+                }
+                if steepest > 0.0 {
+                    cliff[j * nx + i] = steepest.atan().to_degrees();
+                    raw[j * nx + i] = f64::NAN;
+                }
+            }
+        }
+        // The steepest cliff cell among a cell's eight neighbours (0 with none).
+        let beside_cliff = |i: usize, j: usize| {
+            (j.saturating_sub(1)..=(j + 1).min(ny - 1))
+                .flat_map(|b| (i.saturating_sub(1)..=(i + 1).min(nx - 1)).map(move |a| (a, b)))
+                .map(|(a, b)| cliff[b * nx + a])
+                .filter(|c| c.is_finite())
+                .fold(0.0f64, f64::max)
+        };
         let sigma = (self.slope_sigma / h).max(0.5);
         let reach = ((sigma * 3.0).ceil() as usize).clamp(1, 40);
         let weights: Vec<f64> = (0..=reach).map(|k| (-((k * k) as f64) / (2.0 * sigma * sigma)).exp()).collect();
@@ -172,8 +213,19 @@ impl Surface {
                         w += fw * wk;
                     }
                 }
-                if w > 1e-12 {
+                let c = cliff[j * nx + i];
+                if c.is_finite() {
+                    z[j * nx + i] = c;
+                } else if w > 1e-12 {
                     z[j * nx + i] = s / w;
+                    // A cell beside a cliff takes the cliff's slope: where a flat meets a wall
+                    // the level line at the flat's height runs between the two, and with one
+                    // corner of each grid cell steep and one gentle it would fall apart into
+                    // crumbs.
+                    let b = beside_cliff(i, j);
+                    if b > z[j * nx + i] {
+                        z[j * nx + i] = b;
+                    }
                 }
             }
         }
@@ -280,8 +332,11 @@ impl Surface {
 /// Splits a polyline into pieces where `keep` holds and `margin` is not negative. Where only the
 /// margin changes sign between two points, the piece ends (or starts) exactly where it crosses
 /// zero on the straight move between them, so two pass sets split by opposite margins (a slope
-/// limit seen from either side) end on the same line.
-fn split_where(points: &[Vec3], keep: impl Fn(&Vec3) -> bool, margin: impl Fn(Vec2) -> f64) -> Vec<Vec<Vec3>> {
+/// limit seen from either side) end on the same line. Also returns whether every point was
+/// kept: the one piece is then the whole polyline (a closed loop stays closed). A piece's
+/// length does not tell: a loop that leaves the range only at its first point loses that point
+/// and its copy at the end, gains the two crossings, and keeps its length.
+pub(crate) fn split_where(points: &[Vec3], keep: impl Fn(&Vec3) -> bool, margin: impl Fn(Vec2) -> f64) -> (Vec<Vec<Vec3>>, bool) {
     let xy = |p: &Vec3| Vec2::new(p.x, p.y);
     let lerp = |a: &Vec3, b: &Vec3, t: f64| Vec3::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t);
     let crossing = |a: &Vec3, b: &Vec3| {
@@ -301,8 +356,10 @@ fn split_where(points: &[Vec3], keep: impl Fn(&Vec3) -> bool, margin: impl Fn(Ve
     let mut out = Vec::new();
     let mut cur: Vec<Vec3> = Vec::new();
     let mut prev: Option<(&Vec3, bool, bool)> = None;
+    let mut all_kept = true;
     for p in points {
         let (k, m) = (keep(p), margin(xy(p)) >= 0.0);
+        all_kept &= k && m;
         if let Some((a, ka, ma)) = prev
             && ka
             && k
@@ -325,7 +382,8 @@ fn split_where(points: &[Vec3], keep: impl Fn(&Vec3) -> bool, margin: impl Fn(Ve
     if cur.len() >= 2 {
         out.push(cur);
     }
-    out
+    let whole = all_kept && out.len() == 1;
+    (out, whole)
 }
 
 /// The margin of a slope limit at `p`: not negative where the slope is within `[lo, hi]`.
@@ -547,7 +605,22 @@ fn drop_polyline(ctx: &Context, surf: &Surface, tool: &crate::tool::Tool, pts: &
         refine_span(&drop_at, a, b, ctx.tolerance, 16, &mut dropped);
     }
     let in_bounds = |p: &Vec3| polyline::set_contains(&surf.boundary, Vec2::new(p.x, p.y));
-    split_where(&dropped, in_bounds, |p| slope_margin(surf, slope, p)).into_iter().map(|piece| simplify3(&piece, ctx.tolerance)).collect()
+    split_where(&dropped, in_bounds, |p| slope_margin(surf, slope, p))
+        .0
+        .into_iter()
+        .map(|mut piece| {
+            // A piece that stops where the slope crosses a limit ends part way along the straight
+            // move between two samples, which may sag below the surface by up to its chord
+            // error: that end is lifted onto the surface.
+            for k in [0, piece.len() - 1] {
+                let d = drop_at(Vec2::new(piece[k].x, piece[k].y));
+                if d.z > piece[k].z {
+                    piece[k].z = d.z;
+                }
+            }
+            simplify3(&piece, ctx.tolerance)
+        })
+        .collect()
 }
 
 /// Appends the tool's path from `a` to `b` (both on it) to `out`, `b` included: the straight
@@ -826,8 +899,7 @@ fn waterline(
                 pts.push(first);
             }
             let keep = |p: &Vec3| polyline::set_contains(&surf.boundary, Vec2::new(p.x, p.y)) && !surf.near_blocked(Vec2::new(p.x, p.y));
-            let pieces = split_where(&pts, keep, |p| slope_margin(surf, slope_opt, p));
-            let whole = pieces.len() == 1 && pieces[0].len() == pts.len();
+            let (pieces, whole) = split_where(&pts, keep, |p| slope_margin(surf, slope_opt, p));
             for piece in pieces {
                 let simplified = simplify3(&piece, ctx.tolerance);
                 passes.push(Pass { points: simplified, closed: whole });
