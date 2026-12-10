@@ -841,6 +841,74 @@ fn zigzag_waterlines_finish_one_wall_before_the_next() {
     assert_eq!(rep.gouge_cells, 0, "{rep:?}");
 }
 
+/// Four bosses of different heights on a plate: three boxes and a half sphere, `gap` apart.
+fn bosses_mesh(gap: f64) -> Mesh {
+    let w = 20.0;
+    let (a, b) = (5.0, 5.0 + w + gap);
+    let size = b + w + 5.0;
+    let mut all = box_mesh(Vec3::new(0.0, 0.0, 0.0), Vec3::new(size, size, 5.0));
+    let parts = [
+        box_mesh(Vec3::new(a, a, 5.0), Vec3::new(a + w, a + w, 15.0)),
+        box_mesh(Vec3::new(b, a, 5.0), Vec3::new(b + w, a + w, 25.0)),
+        box_mesh(Vec3::new(a, b, 5.0), Vec3::new(a + w, b + w, 20.0)),
+        sphere_mesh(Vec3::new(b + w / 2.0, b + w / 2.0, 5.0), w / 2.0, 24),
+    ];
+    for m in parts {
+        let base = all.positions.len() as u32;
+        all.positions.extend(m.positions);
+        all.triangles.extend(m.triangles.iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
+    }
+    all.normals.clear();
+    all
+}
+
+/// Retracts (rapids that go up) and the rapids' total length.
+fn rapid_stats(tp: &Toolpath) -> (usize, f64) {
+    let mut at: Option<Vec3> = None;
+    let (mut ups, mut len) = (0, 0.0);
+    for m in &tp.moves {
+        if m.kind == MoveKind::Rapid
+            && let Some(a) = at
+        {
+            len += m.to.dist(a);
+            if m.to.z > a.z + 1e-9 {
+                ups += 1;
+            }
+        }
+        at = Some(m.to);
+    }
+    (ups, len)
+}
+
+#[test]
+fn zigzag_steep_waterlines_never_cost_more_air_than_climb() {
+    // A slope limit cuts each level of a flat end mill's waterlines into short pieces. Chained
+    // one by one, zigzag wandered across the bosses' corners and took longer than climb.
+    let mesh = DropMesh::new(&bosses_mesh(6.0));
+    for tool in [flat(6.0), ball(6.0)] {
+        let ctx = ctx_3d(&tool, &mesh, heights(25.0, 0.0));
+        let run = |steep_direction| {
+            let o = op(OpKind::SteepShallow {
+                threshold_deg: 0.0,
+                steep_stepdown: 0.5,
+                shallow_stepover: 0.0,
+                angle_deg: 0.0,
+                steep_first: true,
+                steep_direction,
+            });
+            let (tp, notice) = generate(&o, &ctx).unwrap();
+            let (retracts, rapid) = rapid_stats(&tp);
+            (retracts, rapid, notice.values["time_s"].as_f64().unwrap_or(f64::NAN))
+        };
+        let climb = run(crate::ops::Direction::Climb);
+        let both = run(crate::ops::Direction::Both);
+        let name = tool.name.clone();
+        assert!(both.0 <= climb.0, "{name}: {} retracts with both, {} with climb", both.0, climb.0);
+        assert!(both.1 <= climb.1, "{name}: {:.0} mm of rapids with both, {:.0} with climb", both.1, climb.1);
+        assert!(both.2 <= climb.2, "{name}: {:.0} s with both, {:.0} s with climb", both.2, climb.2);
+    }
+}
+
 #[test]
 fn pocket3d_roughs_around_a_box_without_gouging_it() {
     let mesh = DropMesh::new(&box_mesh(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 20.0, 10.0)));

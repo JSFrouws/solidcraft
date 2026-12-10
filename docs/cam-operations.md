@@ -33,8 +33,8 @@ category's panel) and a `type` of `cam.operation.add`.
 | 3D Adaptive | Adaptive Clearing, Dynamic OptiRough, iMachining 3D | `adaptive3d` | Z-level roughing with adaptive rings and trochoids |
 | 3D Pocket | Pocket Clearing, Offset Roughing, HSR contour | `pocket3d` | Z-level roughing with contour-parallel rings, flat-area levels, rest machining |
 | Parallel | Raster, Linear | `parallel` | passes at an angle following the surface, slope limits |
-| 3D Contour | Waterline, Z-level finishing | `contour3d` | the surface's level contours at each stepdown |
-| Steep and Shallow | Hybrid | `steep_shallow` | waterlines on steep areas, parallel on shallow |
+| 3D Contour | Waterline, Z-level finishing | `contour3d` | the surface's level contours at each stepdown; `direction: both` finishes one wall before the next, stepping down along it |
+| Steep and Shallow | Hybrid | `steep_shallow` | waterlines on steep areas, parallel on shallow; `steep_direction: both` for wall-by-wall waterlines |
 | Scallop | Constant stepover, Equidistant | `scallop` | passes at equal surface distance |
 | Pencil | Corner cleanup, Rest finishing | `pencil` | passes where the tool touches two faces |
 | Horizontal | Flat, Flat areas | `horizontal` | finds flat areas and clears each at its level |

@@ -561,20 +561,51 @@ fn run_surface_passes(
 /// for the passes of the level above that lie within `reach` of it, so one wall is finished
 /// down to its bottom before the tool moves to another, and the tool steps down along the
 /// surface instead of retracting at every level.
-fn chain_nearest(levels: Vec<Vec<Pass>>, reach: f64) -> Vec<Pass> {
+///
+/// A slope limit cuts a level's contour into pieces, often short ones with small gaps. The
+/// pieces of one contour that follow each other within `join` are kept together as a run, in
+/// their order, so the tool finishes a run before it moves on: chaining the pieces one by one
+/// would wander between the runs of a wall, stepping across its corners.
+fn chain_nearest(levels: Vec<Vec<Pass>>, reach: f64, join: f64) -> Vec<Pass> {
     let xy = |p: &Vec3| Vec2::new(p.x, p.y);
-    let mut items: Vec<(usize, Pass)> = Vec::new();
+    // Runs: (level, passes in order).
+    let mut items: Vec<(usize, Vec<Pass>)> = Vec::new();
     for (k, level) in levels.into_iter().enumerate() {
-        items.extend(level.into_iter().map(|p| (k, p)));
+        let mut run: Vec<Pass> = Vec::new();
+        for p in level {
+            let follows = run.last().is_some_and(|l: &Pass| {
+                !l.closed && !p.closed && l.points.last().zip(p.points.first()).is_some_and(|(a, b)| xy(a).dist(xy(b)) <= join)
+            });
+            if !follows && !run.is_empty() {
+                items.push((k, std::mem::take(&mut run)));
+            }
+            run.push(p);
+        }
+        if !run.is_empty() {
+            items.push((k, run));
+        }
     }
-    let bounds: Vec<Aabb2> =
-        items.iter().map(|(_, p)| polyline::bounds_of(std::slice::from_ref(&p.points.iter().map(xy).collect::<Poly>()))).collect();
-    // Whether two passes come within `reach` of each other (vertex to segment, both ways).
-    let near = |a: &Pass, b: &Pass| {
-        let one_way = |a: &Pass, b: &Pass| {
-            a.points.iter().any(|p| {
-                b.points.windows(2).any(|w| polyline::point_segment(xy(p), xy(&w[0]), xy(&w[1])).0 <= reach)
-                    || b.points.len() == 1 && b.points.first().is_some_and(|q| xy(q).dist(xy(p)) <= reach)
+    let first = |r: &[Pass]| r.first().and_then(|p| p.points.first()).copied();
+    let last = |r: &[Pass]| r.last().and_then(|p| p.points.last()).copied();
+    // A run that is one closed contour: it may start at any of its points.
+    fn closed(r: &[Pass]) -> Option<&Pass> {
+        match r {
+            [p] if p.closed => Some(p),
+            _ => None,
+        }
+    }
+    let bounds: Vec<Aabb2> = items
+        .iter()
+        .map(|(_, r)| polyline::bounds_of(std::slice::from_ref(&r.iter().flat_map(|p| p.points.iter().map(xy)).collect::<Poly>())))
+        .collect();
+    // Whether two runs come within `reach` of each other (vertex to segment, both ways).
+    let near = |a: &[Pass], b: &[Pass]| {
+        let one_way = |a: &[Pass], b: &[Pass]| {
+            a.iter().flat_map(|p| p.points.iter()).any(|p| {
+                b.iter().any(|q| {
+                    q.points.windows(2).any(|w| polyline::point_segment(xy(p), xy(&w[0]), xy(&w[1])).0 <= reach)
+                        || q.points.len() == 1 && q.points.first().is_some_and(|q| xy(q).dist(xy(p)) <= reach)
+                })
             })
         };
         one_way(a, b) || one_way(b, a)
@@ -584,7 +615,7 @@ fn chain_nearest(levels: Vec<Vec<Pass>>, reach: f64) -> Vec<Pass> {
         let dy = (a.min.y - b.max.y).max(b.min.y - a.max.y).max(0.0);
         (dx * dx + dy * dy).sqrt()
     };
-    // The passes each one waits for: those of the level above within reach.
+    // The runs each one waits for: those of the level above within reach.
     let waits: Vec<Vec<usize>> = (0..items.len())
         .map(|i| {
             let (k, p) = &items[i];
@@ -600,9 +631,9 @@ fn chain_nearest(levels: Vec<Vec<Pass>>, reach: f64) -> Vec<Pass> {
     let mut order: Vec<(usize, bool, usize)> = Vec::with_capacity(items.len());
     let mut at: Option<Vec2> = None;
     for _ in 0..items.len() {
-        // (pass, reversed, start index, distance)
+        // (run, reversed, start index, distance)
         let mut best: Option<(usize, bool, usize, f64)> = None;
-        for (i, (_, p)) in items.iter().enumerate() {
+        for (i, (_, r)) in items.iter().enumerate() {
             if done[i] || waits[i].iter().any(|j| !done[*j]) {
                 continue;
             }
@@ -616,52 +647,57 @@ fn chain_nearest(levels: Vec<Vec<Pass>>, reach: f64) -> Vec<Pass> {
                     best = Some((i, rev, start, d));
                 }
             };
-            if p.closed {
+            if let Some(p) = closed(r) {
                 for (s, q) in p.points.iter().enumerate() {
                     consider(false, s, q);
                 }
             } else {
-                if let Some(q) = p.points.first() {
-                    consider(false, 0, q);
+                if let Some(q) = first(r) {
+                    consider(false, 0, &q);
                 }
-                if let Some(q) = p.points.last() {
-                    consider(true, 0, q);
+                if let Some(q) = last(r) {
+                    consider(true, 0, &q);
                 }
             }
         }
-        // Every pass waits only for passes of a higher level, so one is always free.
+        // Every run waits only for runs of a higher level, so one is always free.
         let Some((i, rev, start, _)) = best else { break };
         done[i] = true;
-        let p = &items[i].1;
-        at = if p.closed {
-            p.points.get(start)
+        let r = &items[i].1;
+        at = if let Some(p) = closed(r) {
+            p.points.get(start).copied()
         } else if rev {
-            p.points.first()
+            first(r)
         } else {
-            p.points.last()
+            last(r)
         }
-        .map(xy);
+        .map(|p| xy(&p));
         order.push((i, rev, start));
     }
-    let mut slots: Vec<Option<Pass>> = items.into_iter().map(|(_, p)| Some(p)).collect();
-    let mut out = Vec::with_capacity(order.len());
+    let mut slots: Vec<Option<Vec<Pass>>> = items.into_iter().map(|(_, r)| Some(r)).collect();
+    let mut out = Vec::new();
     for (i, rev, start) in order {
-        let Some(mut p) = slots.get_mut(i).and_then(Option::take) else { continue };
+        let Some(mut run) = slots.get_mut(i).and_then(Option::take) else { continue };
         if rev {
-            p.points.reverse();
-        }
-        if p.closed && start > 0 && p.points.len() > 2 {
-            let looped = p.points.first() == p.points.last();
-            if looped {
-                p.points.pop();
-            }
-            let s = start.min(p.points.len() - 1);
-            p.points.rotate_left(s);
-            if looped && let Some(f) = p.points.first().copied() {
-                p.points.push(f);
+            run.reverse();
+            for p in &mut run {
+                p.points.reverse();
             }
         }
-        out.push(p);
+        for mut p in run {
+            if p.closed && start > 0 && p.points.len() > 2 {
+                let looped = p.points.first() == p.points.last();
+                if looped {
+                    p.points.pop();
+                }
+                let s = start.min(p.points.len() - 1);
+                p.points.rotate_left(s);
+                if looped && let Some(f) = p.points.first().copied() {
+                    p.points.push(f);
+                }
+            }
+            out.push(p);
+        }
     }
     out
 }
@@ -729,7 +765,8 @@ fn waterline(
     // Zigzag (`both`): passes chained wall by wall, joined along the surface up to a tool
     // diameter apart.
     let zigzag = direction == Direction::Both;
-    let passes: Vec<Pass> = if zigzag { chain_nearest(per_level, tool.radius() * 2.0) } else { per_level.into_iter().flatten().collect() };
+    let passes: Vec<Pass> =
+        if zigzag { chain_nearest(per_level, tool.radius() * 2.0, stepdown * 2.0) } else { per_level.into_iter().flatten().collect() };
     let stay_down = if zigzag { (stepdown * 2.0).max(tool.radius() * 2.0) } else { stepdown * 2.0 };
     let lk = linker(op, ctx);
     let mut tp = Toolpath::new();
