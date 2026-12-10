@@ -562,10 +562,11 @@ fn run_surface_passes(
 /// down to its bottom before the tool moves to another, and the tool steps down along the
 /// surface instead of retracting at every level.
 ///
-/// A slope limit cuts a level's contour into pieces, often short ones with small gaps. The
-/// pieces of one contour that follow each other within `join` are kept together as a run, in
-/// their order, so the tool finishes a run before it moves on: chaining the pieces one by one
-/// would wander between the runs of a wall, stepping across its corners.
+/// A slope limit cuts a level's contours into pieces, often short ones with small gaps. The
+/// pieces of a level that follow each other within `join` (as climb would link them along the
+/// surface) are kept together as a run, in their order, so the tool finishes a run before it
+/// moves on: chaining the pieces one by one would wander between the runs of a wall, stepping
+/// across its corners.
 fn chain_nearest(levels: Vec<Vec<Pass>>, reach: f64, join: f64) -> Vec<Pass> {
     let xy = |p: &Vec3| Vec2::new(p.x, p.y);
     // Runs: (level, passes in order).

@@ -862,12 +862,12 @@ fn bosses_mesh(gap: f64) -> Mesh {
     all
 }
 
-/// Retracts (rapids that go up) and the rapids' total length.
+/// Retracts (rapid or retract moves that go up) and the total length of those moves.
 fn rapid_stats(tp: &Toolpath) -> (usize, f64) {
     let mut at: Option<Vec3> = None;
     let (mut ups, mut len) = (0, 0.0);
     for m in &tp.moves {
-        if m.kind == MoveKind::Rapid
+        if matches!(m.kind, MoveKind::Rapid | MoveKind::Retract)
             && let Some(a) = at
         {
             len += m.to.dist(a);
