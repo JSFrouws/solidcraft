@@ -2625,6 +2625,35 @@ fn three_axis_operations_pass_over_and_beside_an_overhanging_pillar_never_into_i
 }
 
 #[test]
+fn horizontal_finds_the_flats_not_the_strips_where_a_level_crosses_a_slope() {
+    // The wavy wall has no flat face. The cells of tool positions within the tolerance of a
+    // height are still many where the level crosses the slopes and the wavy top edge: thin
+    // strips, which were counted as hundreds of flat areas.
+    let tool = ball(6.0);
+    let run = |m: &Mesh| {
+        let mesh = DropMesh::new(m);
+        let ctx = ctx_3d(&tool, &mesh, heights(45.0, 0.0));
+        generate(&op(OpKind::Horizontal { stepover: 2.0, direction: Default::default() }), &ctx).unwrap()
+    };
+    let (_, notice) = run(&wavy_wall_with_pillar().0);
+    assert_eq!(notice.values.get("areas"), Some(&serde_json::json!(0)), "{:?}", notice.values);
+    assert!(notice.issues.iter().any(|i| i.code == "no_flat_areas"));
+    // A block on a plate: the plate round the block and the block's top, each at its height,
+    // never lower: the levels of the band where the ball rolls over the block's edge took
+    // the top along, and cut it 0.05 mm under its face.
+    let part = merged(vec![
+        box_mesh(Vec3::new(-15.0, -15.0, -3.0), Vec3::new(15.0, 15.0, 0.0)),
+        box_mesh(Vec3::new(-8.0, -5.0, 0.0), Vec3::new(8.0, 5.0, 10.0)),
+    ]);
+    let (tp, notice) = run(&part);
+    assert_eq!(notice.values.get("areas"), Some(&serde_json::json!(2)), "{:?}", notice.values);
+    for m in tp.moves.iter().filter(|m| m.kind == MoveKind::Cut) {
+        let face = if m.to.x.abs() < 8.0 && m.to.y.abs() < 5.0 { 10.0 } else { 0.0 };
+        assert!(m.to.z >= face - 0.01, "a cut at {:?}", m.to);
+    }
+}
+
+#[test]
 fn the_simulation_reports_the_part_under_its_own_overhang() {
     // The wall under the tilted pillar faces up, but the pillar stands over it: no tool along
     // z reaches it, and the top view the uncut check reads shows only the pillar.

@@ -1496,16 +1496,27 @@ fn horizontal(op: &Operation, ctx: &Context, stepover: f64, direction: Direction
         if *z < ctx.heights.bottom - 1e-6 || *z > ctx.heights.top + 1e-6 {
             continue;
         }
-        // The flat region: cells within tol of the level.
+        // The flat region: cells within tol below the level. A cell whose tool position is
+        // above it is not: the tool at this level would cut into the part there (the top of a
+        // block, 0.05 mm under its face, at a level of the band where the ball rolls over its edge).
         let m = &surf.map;
+        let above = ctx.tolerance * 0.25;
         let flat = HeightMap {
             origin: m.origin,
             cell: m.cell,
             nx: m.nx,
             ny: m.ny,
-            z: m.z.iter().map(|v| if v.is_finite() { -(v - z).abs() } else { f64::NEG_INFINITY }).collect(),
+            z: m.z.iter().map(|v| if v.is_finite() && *v <= z + above { -(z - v).max(0.0) } else { f64::NEG_INFINITY }).collect(),
         };
-        let region = flat.contours(-tol);
+        // Where the level only crosses a slope, the cells within tol of it are a thin strip:
+        // an opening (shrunk, then grown back, by two cells) keeps the flats and drops those.
+        let k = m.cell * 2.0;
+        let raw = flat.contours(-tol);
+        let region = match offset::offset_set(&raw, -k, ctx.tolerance.max(1e-3)) {
+            Ok(core) if core.is_empty() => Vec::new(),
+            Ok(core) => offset::offset_set(&core, k, ctx.tolerance.max(1e-3)).unwrap_or(raw),
+            Err(_) => raw,
+        };
         if region.is_empty() {
             continue;
         }
@@ -1517,7 +1528,7 @@ fn horizontal(op: &Operation, ctx: &Context, stepover: f64, direction: Direction
     let mut notice = Notice::default();
     notice.value("flat_levels", flats.len());
     notice.value("areas", areas);
-    if flats.is_empty() {
+    if areas == 0 {
         notice.issue(Issue::info("no_flat_areas", "no flat areas were found within the boundary"));
     }
     Ok((tp, notice))
