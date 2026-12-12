@@ -483,9 +483,15 @@ fn circle_segment_params(c: Vec2, r: f64, a: Vec2, d: Vec2) -> Vec<f64> {
     let bb = 2.0 * f.dot(d);
     let cc = f.dot(f) - r * r;
     let disc = bb * bb - 4.0 * aa * cc;
-    if disc < 0.0 {
+    // A segment tangent to the circle has a discriminant of zero, which rounding makes a hair
+    // negative at some points and not at others: a flat end mill exactly a radius beside a
+    // wall's top edge then touched it at one point and missed it at the next, and its pass
+    // jumped up and down the wall. Within rounding of zero, it touches.
+    let scale = bb * bb + (4.0 * aa * cc).abs();
+    if disc < -1e-12 * scale {
         return Vec::new();
     }
+    let disc = disc.max(0.0);
     let s = disc.sqrt();
     vec![(-bb - s) / (2.0 * aa), (-bb + s) / (2.0 * aa)]
 }

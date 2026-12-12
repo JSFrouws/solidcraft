@@ -1959,3 +1959,26 @@ fn the_default_post_is_the_machine_s_own_else_by_its_axes() {
         assert!(Post::builtin(id).is_some(), "{}: {id}", e.id);
     }
 }
+
+#[test]
+fn a_tool_exactly_a_radius_beside_a_wall_stays_on_its_top_edge() {
+    // Along a block's side, exactly a radius away, the tool rests on the top edge all the way:
+    // up once onto the block and down once off it. A flat end mill touched the edge at some
+    // points and missed it at others (rounding of a tangency), so its pass jumped up and down
+    // the 10 mm wall 24 times.
+    let mut part = box_mesh(Vec3::new(-15.0, -15.0, -3.0), Vec3::new(25.0, 25.0, 0.0));
+    let block = box_mesh(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 20.0, 10.0));
+    let base = part.positions.len() as u32;
+    part.positions.extend(block.positions);
+    part.triangles.extend(block.triangles.iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
+    part.normals.clear();
+    let mesh = DropMesh::new(&part);
+    for tool in [ball(6.0), flat(6.0)] {
+        for y in [-3.0, 23.0] {
+            let zs: Vec<f64> = (0..=200).map(|k| mesh.drop_z(&tool, Vec2::new(-5.0 + k as f64 * 0.15, y), -100.0).map_or(-100.0, |c| c.z)).collect();
+            let jumps = zs.windows(2).filter(|w| (w[1] - w[0]).abs() > 1.0).count();
+            let on_top = zs.iter().filter(|z| **z > 1.0).count();
+            assert_eq!((jumps, on_top), (2, 133), "{:?} at y {y}", tool.kind);
+        }
+    }
+}
