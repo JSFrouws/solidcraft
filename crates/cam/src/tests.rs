@@ -2593,12 +2593,11 @@ fn three_axis_operations_pass_over_and_beside_an_overhanging_pillar_never_into_i
         let (tp, _) = generate(&op(kind.clone()), &ctx).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         assert!(tp.moves.iter().filter(|m| m.kind == MoveKind::Cut).count() > 20, "{name} cuts nothing");
         let ball_only: &[[Vec3; 3]] = if tool.kind == ToolKind::BallEnd { &pillar } else { &[] };
-        // Sideways into a vertical face: within the tolerance (0.05) for the passes dropped
-        // on the surface. The waterlines and the roughing levels are contours of a grid of tool
-        // positions (0.2 mm here) and run up to 0.13 mm to the side of where the exact drop puts
-        // them, which is more than the tolerance (the roughing at z 28.5 reaches 0.11 mm into
-        // the side of the pillar's rounded upper edge).
-        let waterlines = matches!(kind, OpKind::Contour3d { .. } | OpKind::SteepShallow { .. } | OpKind::Pocket3d { .. });
+        // Sideways into a vertical face: within the tolerance (0.05), the waterlines too (each
+        // point is checked with an exact drop and moved off the wall). Pocket3d's levels are
+        // regions from a grid of tool positions (0.2 mm here) and reach up to 0.11 mm into the
+        // side of the pillar's rounded upper edge, at z 28.5; that is roughing, with stock left.
+        let waterlines = matches!(kind, OpKind::Pocket3d { .. });
         let slack = if waterlines { 0.2 } else { 0.06 };
         let (into_part, into_pillar, at) = deepest_cut_into(&tp, tool, &mesh, ball_only, slack);
         assert!(into_part <= 0.1, "{name}: the tool goes {into_part} mm into the part at {at:?}");

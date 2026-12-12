@@ -165,8 +165,29 @@ impl Surface {
 
     /// Level contours of the CL surface at `z` (where the tool touches the surface at this
     /// height), as polylines clipped to the unblocked area; `clipped` from [`Surface::clipped`].
-    fn waterlines_on(&self, clipped: &HeightMap, z: f64) -> Vec<Poly> {
-        clipped.contours(z).iter().map(|l| polyline::simplify_closed(l, self.map.cell * 0.3)).filter(|l| l.len() >= 3).collect()
+    /// The grid's contour is interpolated across cells, which is off by up to a cell where the
+    /// surface is steep, so each point is settled on the level with exact drops (`drop_z`)
+    /// before the loop is simplified, within `tol`. Points by the boundary's edge are left as
+    /// they are: the waterlines drop them.
+    fn waterlines_on(&self, clipped: &HeightMap, z: f64, drop_z: &dyn Fn(Vec2) -> f64, tol: f64) -> Vec<Poly> {
+        clipped
+            .contours(z)
+            .iter()
+            .map(|l| {
+                let settled: Poly = l
+                    .iter()
+                    .map(|p| {
+                        if self.near_blocked(*p) {
+                            return *p;
+                        }
+                        let q = settle_on_level(drop_z, clipped, *p, z, tol);
+                        if self.near_blocked(q) { *p } else { q }
+                    })
+                    .collect();
+                polyline::simplify_closed(&settled, (tol * 0.5).min(self.map.cell * 0.3))
+            })
+            .filter(|l| l.len() >= 3)
+            .collect()
     }
 
     /// Heights of flat areas: CL values shared by many cells.
@@ -702,9 +723,10 @@ fn waterline(
     let slope_opt = if slope.0 <= 0.0 && slope.1 >= 90.0 { None } else { Some(slope) };
     // Each level is independent: levels run in parallel and are joined in order, top down.
     let clipped = surf.clipped();
+    let drop_z = |p: Vec2| ctx.drop(&vtool, p, surf.floor).map_or(surf.floor, |c| c.z);
     let per_level = crate::par::map(&zs, |z| {
         let mut passes: Vec<Pass> = Vec::new();
-        for loop_ in surf.waterlines_on(&clipped, *z) {
+        for loop_ in surf.waterlines_on(&clipped, *z, &drop_z, ctx.tolerance) {
             let oriented = super::orient_for(&loop_, direction, !polyline::is_ccw(&loop_));
             let mut pts: Vec<Vec3> = oriented.iter().map(|p| Vec3::new(p.x, p.y, *z)).collect();
             if let Some(first) = pts.first().copied() {
@@ -740,6 +762,53 @@ fn waterline(
     notice.value("levels", zs.len());
     notice.value("passes", passes.len());
     Ok((tp, notice))
+}
+
+/// A point of a level contour moved onto the level: where the exact drop at `p` is above `z`
+/// (the tool at this height would stand in the part) it is moved downhill, and where it is
+/// below (the tool would hang short of the surface) uphill, to where the drop crosses `z`,
+/// found by bisection within two cells of the `map`. It ends on the clear side, within a tenth
+/// of `tol`. A point with no crossing in reach is kept.
+fn settle_on_level(drop_z: &dyn Fn(Vec2) -> f64, map: &HeightMap, p: Vec2, z: f64, tol: f64) -> Vec2 {
+    let clear = |q: Vec2| drop_z(q) <= z + tol * 0.25;
+    let d0 = drop_z(p) - z;
+    if d0.abs() <= tol * 0.25 {
+        return p;
+    }
+    let h = map.cell;
+    let grad = Vec2::new(
+        map.sample(p + Vec2::new(h, 0.0)) - map.sample(p - Vec2::new(h, 0.0)),
+        map.sample(p + Vec2::new(0.0, h)) - map.sample(p - Vec2::new(0.0, h)),
+    );
+    let len = grad.len();
+    if !len.is_finite() || len < 1e-12 {
+        return p;
+    }
+    let p_clear = d0 < 0.0;
+    // Downhill out of the part, uphill towards the surface.
+    let dir = if p_clear { grad * (1.0 / len) } else { grad * (-1.0 / len) };
+    let steps = 8;
+    let mut last = p;
+    for k in 1..=steps {
+        let q = p + dir * (h * 2.0 * k as f64 / steps as f64);
+        if clear(q) != p_clear {
+            let (mut ok, mut bad) = if p_clear { (last, q) } else { (q, last) };
+            for _ in 0..16 {
+                if (ok - bad).len() < tol * 0.1 {
+                    break;
+                }
+                let mid = (ok + bad) * 0.5;
+                if clear(mid) {
+                    ok = mid;
+                } else {
+                    bad = mid;
+                }
+            }
+            return ok;
+        }
+        last = q;
+    }
+    p
 }
 
 fn scallop(op: &Operation, ctx: &Context, stepover: f64, direction: Direction) -> Result<(Toolpath, Notice)> {
