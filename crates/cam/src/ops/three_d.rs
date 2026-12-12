@@ -262,7 +262,7 @@ fn pocket3d(
         LevelMotion::Rings { .. } => default_stepover(tool, false),
         LevelMotion::Adaptive { .. } => tool.diameter * 0.2,
     };
-    let stepdown = if stepdown > 0.0 { stepdown } else { tool.diameter * 0.5 };
+    let stepdown = super::not_finer_than_tolerance("stepdown", if stepdown > 0.0 { stepdown } else { tool.diameter * 0.5 }, ctx.tolerance)?;
     let min_r = match motion {
         LevelMotion::Adaptive { min_r, .. } if min_r > 0.0 => min_r,
         _ => tool.radius() * 0.5,
@@ -700,7 +700,7 @@ fn waterline(
 ) -> Result<(Toolpath, Notice)> {
     let tool = ctx.tool;
     let vtool = ctx.virtual_tool();
-    let stepdown = if stepdown > 0.0 { stepdown } else { default_stepover(tool, true) };
+    let stepdown = super::not_finer_than_tolerance("stepdown", if stepdown > 0.0 { stepdown } else { default_stepover(tool, true) }, ctx.tolerance)?;
     let built;
     let surf = match surface {
         Some(s) => s,
@@ -822,7 +822,7 @@ fn scallop(op: &Operation, ctx: &Context, stepover: f64, direction: Direction) -
 pub(crate) fn scallop_with(op: &Operation, ctx: &Context, stepover: f64, direction: Direction, rule: ScallopRule) -> Result<(Toolpath, Notice)> {
     let tool = ctx.tool;
     let vtool = ctx.virtual_tool();
-    let stepover = if stepover > 0.0 { stepover } else { default_stepover(tool, true) };
+    let stepover = super::not_finer_than_tolerance("stepover", if stepover > 0.0 { stepover } else { default_stepover(tool, true) }, ctx.tolerance)?;
     let boundary = ctx.boundary()?;
     let floor = ctx.heights.bottom.min(ctx.model_z().0) - 1.0;
     let (bottom, top) = (ctx.heights.bottom, ctx.heights.top.max(ctx.heights.bottom));
@@ -1316,7 +1316,14 @@ fn radial(op: &Operation, ctx: &Context, angle_step_deg: f64, center: Option<Vec
     for k in 0..n {
         let a = (k as f64 * step_deg).to_radians();
         let dir = Vec2::from_angle(a);
-        let mut line = vec![c + dir * inner_radius.max(0.0), c + dir * rmax];
+        // Only the piece of the ray over the boundary's bounds is sampled: a centre far from
+        // the part would otherwise sample kilometres of empty ray.
+        let Some((t0, t1)) = ray_through(c, dir, &b.inflated(surf.map.cell * 2.0)) else { continue };
+        let (t0, t1) = (t0.max(inner_radius.max(0.0)), t1.min(rmax));
+        if t1 <= t0 {
+            continue;
+        }
+        let mut line = vec![c + dir * t0, c + dir * t1];
         if k % 2 == 1 {
             line.reverse();
         }
@@ -1333,15 +1340,44 @@ fn radial(op: &Operation, ctx: &Context, angle_step_deg: f64, center: Option<Vec
     Ok((tp, notice))
 }
 
+/// Where the ray from `c` along the unit `dir` crosses the box `b`: the distances along it
+/// (from, to), or `None` when it misses.
+fn ray_through(c: Vec2, dir: Vec2, b: &Aabb2) -> Option<(f64, f64)> {
+    let (mut t0, mut t1) = (f64::NEG_INFINITY, f64::INFINITY);
+    for (o, d, lo, hi) in [(c.x, dir.x, b.min.x, b.max.x), (c.y, dir.y, b.min.y, b.max.y)] {
+        if d.abs() < 1e-15 {
+            if o < lo || o > hi {
+                return None;
+            }
+        } else {
+            let (a, z) = ((lo - o) / d, (hi - o) / d);
+            t0 = t0.max(a.min(z));
+            t1 = t1.min(a.max(z));
+        }
+    }
+    (t0.is_finite() && t1.is_finite() && t1 >= t0.max(0.0)).then_some((t0.max(0.0), t1))
+}
+
 fn morphed_spiral(op: &Operation, ctx: &Context, stepover: f64) -> Result<(Toolpath, Notice)> {
     let tool = ctx.tool;
     let vtool = ctx.virtual_tool();
-    let stepover = if stepover > 0.0 { stepover } else { default_stepover(tool, true) };
+    let stepover = super::not_finer_than_tolerance("stepover", if stepover > 0.0 { stepover } else { default_stepover(tool, true) }, ctx.tolerance)?;
     let surf = Surface::build(ctx, &vtool)?;
-    // Rings of the boundary stepping inward; one spiral per outer area, from the inside out.
-    let family = offset::inward_family(&surf.boundary, stepover, ctx.tolerance, 100_000)?;
-    let outers: Vec<Poly> = family[0].iter().filter(|p| polyline::is_ccw(p)).cloned().collect();
+    // The spiral has about (half the narrower side / stepover) turns of (perimeter / step)
+    // points each: refused before the rings are made when that is past the move limit.
     let step = sample_step(ctx);
+    let b = polyline::bounds_of(&surf.boundary);
+    let turns = (b.size().x.min(b.size().y) * 0.5 / stepover).ceil();
+    let per_turn = (surf.boundary.iter().map(|l| polyline::perimeter(l)).sum::<f64>() / step).ceil().max(16.0);
+    if !(turns * per_turn <= crate::MAX_MOVES as f64) {
+        return Err(CamError::TooLarge(format!(
+            "a stepover of {stepover} mm makes about {turns:.0} turns of {per_turn:.0} points, past the {} move limit; use a larger stepover",
+            crate::MAX_MOVES
+        )));
+    }
+    // Rings of the boundary stepping inward; one spiral per outer area, from the inside out.
+    let family = offset::inward_family(&surf.boundary, stepover, ctx.tolerance, (turns as usize + 2).min(100_000))?;
+    let outers: Vec<Poly> = family[0].iter().filter(|p| polyline::is_ccw(p)).cloned().collect();
     let mut passes: Vec<Pass> = Vec::new();
     for outer in &outers {
         // The rings of this area: the ring of each depth that lies inside `outer` (first found).

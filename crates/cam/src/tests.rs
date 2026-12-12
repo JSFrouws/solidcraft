@@ -2724,11 +2724,6 @@ fn hostile_numbers_and_meshes_never_panic_in_3d_operations() {
         let values: &[f64] = if *mname == "box" { &[f64::NAN, 0.0, -1.0, f64::INFINITY, f64::NEG_INFINITY, 1e12] } else { &[1.0] };
         for v in values {
             for (name, kind) in three_d_kinds(*v) {
-                // Radial around a centre a million kilometres from the part takes minutes: see
-                // `hostile_3d_cases_that_take_minutes`.
-                if *mname == "far away" && name == "radial" {
-                    continue;
-                }
                 cases.push((format!("{mname}/{name}/{v}"), m, kind));
             }
         }
@@ -2744,19 +2739,31 @@ fn hostile_numbers_and_meshes_never_panic_in_3d_operations() {
 }
 
 #[test]
-#[ignore = "known: these two do not bound their work and run for minutes (over 500 s and 440 s when written)"]
-fn hostile_3d_cases_that_take_minutes() {
+fn hostile_3d_cases_that_used_to_take_minutes_are_refused_or_done_in_seconds() {
+    // They ran for 500 s, 440 s and 130 s: each now sees what it would take before taking it.
     let meshes = hostile_meshes();
     let t0 = std::time::Instant::now();
-    // A stepover of a micron: the rings of the boundary are offset one by one.
-    generate_3d_checked("morphed spiral, 0.001 stepover", &meshes[0].1, OpKind::MorphedSpiral { stepover: 0.001 });
-    // Rays from a centre a million kilometres from the part.
-    generate_3d_checked(
-        "radial, far away",
-        &meshes[4].1,
-        OpKind::Radial { angle_step_deg: 1.0, center: Some(Vec2::new(1.0, 1.0)), inner_radius: 1.0 },
-    );
-    assert!(t0.elapsed().as_secs() < 60, "took {:?}", t0.elapsed());
+    let run = |m: &Mesh, kind: OpKind| {
+        let mesh = DropMesh::new(m);
+        let tool = ball(6.0);
+        let mut ctx = ctx_3d(&tool, &mesh, heights(12.0, 0.0));
+        ctx.geometry.loops = vec![polyline::circle(Vec2::new(10.0, 10.0), 6.0, 0.01)];
+        generate(&op(kind), &ctx)
+    };
+    // A stepover of a micron, finer than the tolerance: 6000 rings, refused. So is Scallop's,
+    // which stopped at its ring cap and said nothing.
+    for kind in [OpKind::MorphedSpiral { stepover: 0.001 }, OpKind::Scallop { stepover: 0.001, direction: Default::default() }] {
+        let r = run(&meshes[0].1, kind);
+        assert!(matches!(r, Err(crate::CamError::Param(_))), "{:?}", r.map(|(tp, _)| tp.moves.len()));
+    }
+    // Rays from a centre far from the part: only the piece over the boundary is sampled.
+    let r = run(&meshes[4].1, OpKind::Radial { angle_step_deg: 1.0, center: Some(Vec2::new(1.0, 1.0)), inner_radius: 1.0 });
+    assert!(r.is_ok() || matches!(r, Err(crate::CamError::Geometry(_))), "{:?}", r.err());
+    // A stepdown of a micron: 12000 levels, finer than the tolerance, refused.
+    let kind =
+        OpKind::Adaptive3d { optimal_load: 0.001, stepdown: 0.001, minimum_radius: 0.001, direction: Default::default(), flat_area_detection: true };
+    assert!(matches!(run(&meshes[0].1, kind), Err(crate::CamError::Param(_))));
+    assert!(t0.elapsed().as_secs() < 30, "took {:?}", t0.elapsed());
 }
 
 #[test]
