@@ -2071,3 +2071,45 @@ fn the_default_post_is_the_machine_s_own_else_by_its_axes() {
         assert!(Post::builtin(id).is_some(), "{}: {id}", e.id);
     }
 }
+
+#[test]
+fn roughing_keeps_the_tool_off_the_part_at_its_open_edge() {
+    // Where a terrain sheet just ends, the free region at a level is traced across a jump in
+    // the CL map. Each level's tool positions are checked with the exact drop cutter, every
+    // 0.25 mm along every move at the level, with the tool 0.02 mm narrower (a touch at its rim
+    // is no cut): none may stand more than 0.1 mm below the surface (the roughing tolerance is up to 0.08 mm). Before,
+    // the outline there was simplified by up to a cell and then shrunk by only one, and these
+    // terrains lost a sliver up to 0.25 mm wide and 6.6 mm tall off the sheet's edge.
+    let tool = flat(8.0);
+    let probe = flat(8.0 - 0.04);
+    let pocket = OpKind::Pocket3d { stepover: 3.2, stepdown: 3.0, direction: Default::default(), flat_area_detection: false, order_by_depth: false };
+    let adaptive =
+        OpKind::Adaptive3d { optimal_load: 1.5, stepdown: 3.0, minimum_radius: 0.0, direction: Default::default(), flat_area_detection: true };
+    let cases = [4u64, 13, 18].map(|s| (s, &pocket)).into_iter().chain([13u64, 21].map(|s| (s, &adaptive)));
+    for (seed, kind) in cases {
+        let (mesh, tol) = bumpy_terrain(seed);
+        let floor = mesh.bounds.min.z - 50.0;
+        let mut ctx = ctx_3d(&tool, &mesh, heights(mesh.bounds.max.z + 2.0, mesh.bounds.min.z));
+        ctx.tolerance = tol;
+        let o = op(kind.clone());
+        let name = o.kind.type_name();
+        let (tp, _) = generate(&o, &ctx).unwrap_or_else(|e| panic!("terrain {seed}: {name} failed: {e}"));
+        let mut worst = (0.0f64, Vec3::new(0.0, 0.0, 0.0));
+        for w in tp.moves.windows(2) {
+            let (a, m) = (w[0].to, &w[1]);
+            if m.kind == MoveKind::Rapid || (a.z - m.to.z).abs() > 1e-9 {
+                continue;
+            }
+            let n = ((a.dist(m.to) / 0.25).ceil() as usize).max(1);
+            for k in 0..=n {
+                let p = a + (m.to - a) * (k as f64 / n as f64);
+                if let Some(c) = mesh.drop_z(&probe, Vec2::new(p.x, p.y), floor)
+                    && c.z - p.z > worst.0
+                {
+                    worst = (c.z - p.z, p);
+                }
+            }
+        }
+        assert!(worst.0 <= 0.1, "terrain {seed}, {name}: the tool cuts {:.2} mm into the part at {:?}", worst.0, worst.1);
+    }
+}

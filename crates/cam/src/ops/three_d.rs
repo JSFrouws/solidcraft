@@ -1310,17 +1310,37 @@ fn fixture_tops(ctx: &Context) -> Vec<f64> {
 
 /// The region where a tool may sit at height `z` on a CL map: loops of `{CL < z}`.
 fn free_region_of(map: &HeightMap, z: f64) -> Vec<Poly> {
+    // Where the CL surface jumps (a vertical wall, or the edge of an open sheet), the contour
+    // is interpolated between a free and a blocked cell, up to a cell into the blocked side, and
+    // simplifying it may move it up to a cell further. So at a jump the low cell is taken as
+    // high as its neighbour (one cell more of wall), and the shrink below takes the other cell.
+    // A smooth slope has no jump: there the interpolation is close and one cell is enough.
+    let jump = map.cell * 4.0;
+    let raised: Vec<f64> = (0..map.z.len())
+        .map(|k| {
+            let (i, j) = (k % map.nx.max(1), k / map.nx.max(1));
+            let v = map.get(i, j).unwrap_or(f64::NAN);
+            if !v.is_finite() {
+                return v;
+            }
+            [(i.wrapping_sub(1), j), (i + 1, j), (i, j.wrapping_sub(1)), (i, j + 1)]
+                .iter()
+                .filter_map(|&(a, b)| map.get(a, b))
+                .filter(|n| n.is_finite() && *n - v > jump)
+                .fold(v, f64::max)
+        })
+        .collect();
     // contours() returns loops where the map is above the level: negate.
     let neg = HeightMap {
         origin: map.origin,
         cell: map.cell,
         nx: map.nx,
         ny: map.ny,
-        z: map.z.iter().map(|v| if v.is_finite() { -v } else { f64::NEG_INFINITY }).collect(),
+        z: raised.iter().map(|v| if v.is_finite() { -v } else { f64::NEG_INFINITY }).collect(),
     };
     let loops: Vec<Poly> = neg.contours(-z).iter().map(|l| polyline::simplify_closed(l, map.cell)).filter(|l| l.len() >= 3).collect();
-    // Where the CL surface jumps (a vertical wall), the contour is interpolated between a
-    // free and a blocked cell; one cell of shrink keeps the tool centre on the free side.
+    // Where the contour was interpolated across a jump, one cell of shrink keeps the tool
+    // centre on the free side.
     offset::offset_set(&loops, -map.cell, map.cell * 0.1).unwrap_or(loops)
 }
 
