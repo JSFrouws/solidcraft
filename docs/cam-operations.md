@@ -46,6 +46,12 @@ category's panel) and a `type` of `cam.operation.add`.
 | Ramp | | planned | waterlines that ramp between levels |
 | Geodesic | | planned | constant geodesic distance over free-form surfaces |
 
+The Z-level operations (`pocket3d`, `adaptive3d`, `contour3d`, `steep_shallow`), `scallop` and
+`morphed_spiral` refuse a stepdown or stepover finer than the tolerance: passes that close cut
+nothing new, and each level or ring reads the whole part, so a micron step runs for minutes.
+`morphed_spiral` also refuses a stepover whose turns would pass the move limit before it
+makes them. `radial` samples each ray only where it crosses the boundary.
+
 ### Scallop
 
 Scallop grows its passes as rings, from the boundary inward, each from the one before on the
