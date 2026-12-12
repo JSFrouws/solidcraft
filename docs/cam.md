@@ -386,8 +386,10 @@ lists them.
 than the operation needs), `not_generated`, `sketch_not_level`, `face_not_level`,
 `hole_not_aligned`, `generation_failed`, `accelerated` (info: the GPU did part of the work),
 `scallop_rule`, `scallop_distance` (info: Scallop stepped by distance, not by ridge height, in
-part or in all) and `scallop_uncut` (warning: Scallop's rings stopped short of the middle of an
-area; see [cam-operations.md](cam-operations.md)).
+part or in all), `scallop_uncut` (warning: Scallop's rings stopped short of the middle of an
+area, or part of the area is out of every pass's reach) and `scallop_ridges` (warning: Scallop
+leaves ridges higher than its stepover promises over an area; see
+[cam-operations.md](cam-operations.md)).
 
 ## Where things live
 

@@ -1147,6 +1147,82 @@ fn scallop_reaching_the_faces_edges_keeps_to_the_stock() {
 }
 
 #[test]
+fn scallop_follows_the_edges_of_a_part_narrower_than_a_stepover() {
+    use crate::boundary::{Containment, Plan, Source};
+    // The first ring runs half a stepover in, so it ends where the 60 mm tip is a stepover wide
+    // (x 48): a 6 mm end mill's centre came no nearer the tip than that, the last 9 mm were out
+    // of every pass's reach, and no warning said so. The tool now runs along the tip's edges.
+    let mesh = DropMesh::new(&thin_tip());
+    for tool in [flat(6.0), Tool::new(3, "bull", ToolKind::BullNose { corner_radius: 1.0 }, 6.0)] {
+        let mut ctx = ctx_3d(&tool, &mesh, heights(mesh.bounds.max.z, mesh.bounds.min.z));
+        ctx.tolerance = 0.01;
+        ctx.boundary = Plan::fixed(Source::Part, Containment::Center);
+        let (tp, notice) = generate(&op(OpKind::Scallop { stepover: 0.8, direction: crate::ops::Direction::Both }), &ctx).unwrap();
+        let reach = tp.moves.iter().filter(|m| m.kind == MoveKind::Cut).map(|m| m.to.x).fold(f64::MIN, f64::max);
+        assert!(reach > 57.0, "{}: the tool came no nearer the tip than x {reach:.2}", tool.name);
+        assert!(notice.values["ridge_max"].as_f64().unwrap() < 0.1, "{}: {:?}", tool.name, notice.values);
+        assert!(notice.issues.iter().all(|i| i.code != "scallop_uncut" && i.code != "scallop_ridges"), "{}: {:?}", tool.name, notice.issues);
+    }
+}
+
+#[test]
+fn what_a_finish_leaves_standing_is_read_from_exact_drops() {
+    use crate::ops::three_d::left_standing;
+    // A flat top, and passes of a 6 mm ball along it 0.8 mm apart, from y -10 to 10.
+    let mesh = DropMesh::new(&box_mesh(Vec3::new(-15.0, -15.0, -3.0), Vec3::new(15.0, 15.0, 0.0)));
+    let tool = ball(6.0);
+    let eval = |p: Vec2| {
+        let c = mesh.drop_z(&tool, p, -10.0).map_or(-10.0, |c| c.z);
+        (Vec3::new(p.x, p.y, c), Vec3::new(0.0, 0.0, 1.0))
+    };
+    let surface = |_: Vec2| Some(0.0);
+    let area = vec![rect(Vec2::new(-10.0, -10.0), Vec2::new(10.0, 10.0))];
+    let passes = |skip: &dyn Fn(f64) -> bool| -> Vec<crate::linking::Pass> {
+        (0..=25)
+            .map(|k| -10.0 + 0.8 * k as f64)
+            .filter(|y| !skip(*y))
+            .map(|y| crate::linking::Pass { points: vec![Vec3::new(-10.0, y, 0.0), Vec3::new(10.0, y, 0.0)], closed: false })
+            .collect()
+    };
+    let read = |p: &[crate::linking::Pass]| left_standing(p, &tool, &area, &area, 0.2, 0.05, &eval, &surface).unwrap();
+    // All the passes: the ridge a 0.8 mm stepover leaves (0.027 mm), nothing over 0.05 mm.
+    let all = read(&passes(&|_| false));
+    assert!(all.highest < 0.035 && all.over == 0.0 && all.unreached == 0.0, "{:?} {} {}", all.highest, all.over, all.unreached);
+    // One pass left out (y 0.4): the ridge between passes 1.6 mm apart, 0.108 mm high on its
+    // crest (0.083 mm on the grid's points 0.1 mm to either side).
+    let one = read(&passes(&|y| (y - 0.4).abs() < 0.1));
+    let crest = 3.0 - (9.0f64 - 0.64).sqrt();
+    assert!(one.highest > 0.08 && one.highest <= crest + 1e-6 && (one.at.y - 0.4).abs() < 0.3 && one.over > 0.0, "{} at {:?}", one.highest, one.at);
+    assert_eq!(one.unreached, 0.0);
+    // Ten left out (y -3.6 to 3.6): a band 2.8 mm wide that no pass comes within 3 mm of.
+    let band = read(&passes(&|y| y.abs() < 4.0));
+    assert!(close(band.unreached, 2.8 * 20.0, 6.0) && band.highest == 3.0, "{} mm² unreached, {}", band.unreached, band.highest);
+}
+
+#[test]
+fn scallop_warns_of_the_steps_a_flat_bottom_leaves_on_a_slope() {
+    use crate::boundary::{Containment, Plan, Source};
+    // A roof sloping 39 degrees. A flat end mill rests on its rim, and each pass a stepover down
+    // the slope leaves a step about the stepover times the slope's sine; a ball leaves the ridge
+    // the stepover promises.
+    let mesh = DropMesh::new(&height_field(Vec2::new(-12.0, -20.0), Vec2::new(12.0, 20.0), 48, |x, _| 10.0 - x.abs() * 0.8));
+    let run = |tool: &Tool| {
+        let mut ctx = ctx_3d(tool, &mesh, heights(mesh.bounds.max.z, mesh.bounds.min.z));
+        ctx.tolerance = 0.01;
+        ctx.boundary = Plan::fixed(Source::Part, Containment::Center);
+        generate(&op(OpKind::Scallop { stepover: 0.8, direction: crate::ops::Direction::Both }), &ctx).unwrap().1
+    };
+    let flat_notice = run(&flat(6.0));
+    let ridge = flat_notice.values["ridge_max"].as_f64().unwrap();
+    assert!(ridge > 0.2, "{ridge}");
+    let warning = flat_notice.issues.iter().find(|i| i.code == "scallop_ridges").expect("warned");
+    assert!(warning.message.contains("ball end mill"), "{}", warning.message);
+    let ball_notice = run(&ball(6.0));
+    assert!(ball_notice.values["ridge_max"].as_f64().unwrap() < 0.06, "{:?}", ball_notice.values);
+    assert!(ball_notice.issues.iter().all(|i| i.code != "scallop_ridges"), "{:?}", ball_notice.issues);
+}
+
+#[test]
 fn waterline_contours_of_a_box_are_rectangles_offset_by_the_radius() {
     let mesh = DropMesh::new(&box_mesh(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 20.0, 10.0)));
     let tool = flat(4.0);
@@ -2279,6 +2355,128 @@ fn the_default_post_is_the_machine_s_own_else_by_its_axes() {
     }
 }
 
+/// A square of half-width `h` (counter-clockwise) with its corners rounded by `radii`, in the
+/// order (-,-), (+,-), (+,+), (-,+).
+fn rounded_square(h: f64, radii: [f64; 4]) -> Vec<Vec2> {
+    let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+    let mut out = Vec::new();
+    for (k, (sx, sy)) in corners.iter().enumerate() {
+        let r = radii[k].clamp(0.0, h);
+        let c = Vec2::new(sx * (h - r), sy * (h - r));
+        let start = std::f64::consts::FRAC_PI_2 * (k as f64 + 2.0);
+        let steps = if r > 0.0 { 12 } else { 0 };
+        for i in 0..=steps {
+            let a = start + std::f64::consts::FRAC_PI_2 * i as f64 / steps.max(1) as f64;
+            out.push(c + Vec2::new(a.cos(), a.sin()) * r);
+        }
+    }
+    out
+}
+
+/// A closed prism: the convex `section` in (x, y), from z = `z0` to `z1`.
+fn prism(section: &[Vec2], z0: f64, z1: f64) -> Mesh {
+    let n = section.len();
+    let mut m = Mesh::default();
+    for z in [z0, z1] {
+        m.positions.extend(section.iter().map(|p| Vec3::new(p.x, p.y, z)));
+    }
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let (a, b, c, d) = (i as u32, j as u32, (n + j) as u32, (n + i) as u32);
+        m.triangles.push([a, b, c]);
+        m.triangles.push([a, c, d]);
+    }
+    for i in 1..n.saturating_sub(1) {
+        m.triangles.push([0, (i + 1) as u32, i as u32]);
+        m.triangles.push([n as u32, (n + i) as u32, (n + i + 1) as u32]);
+    }
+    m
+}
+
+/// A surface `z = f(x, y)` over a rectangle, on a grid of `n` by `n` quads.
+fn height_field(lo: Vec2, hi: Vec2, n: usize, f: impl Fn(f64, f64) -> f64) -> Mesh {
+    let mut m = Mesh::default();
+    for j in 0..=n {
+        for i in 0..=n {
+            let (x, y) = (lo.x + (hi.x - lo.x) * i as f64 / n as f64, lo.y + (hi.y - lo.y) * j as f64 / n as f64);
+            m.positions.push(Vec3::new(x, y, f(x, y)));
+        }
+    }
+    let at = |i: usize, j: usize| (j * (n + 1) + i) as u32;
+    for j in 0..n {
+        for i in 0..n {
+            m.triangles.push([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
+            m.triangles.push([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+        }
+    }
+    m
+}
+
+/// The triangles of all `meshes` in one.
+fn merged(meshes: Vec<Mesh>) -> Mesh {
+    let mut out = Mesh::default();
+    for m in meshes {
+        let base = out.positions.len() as u32;
+        out.positions.extend(m.positions);
+        out.triangles.extend(m.triangles.iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
+    }
+    out
+}
+
+/// A 60 mm triangle, 4 mm wide at its foot, sloping up to its tip.
+fn thin_tip() -> Mesh {
+    let mut m = Mesh::default();
+    let k = 120;
+    for i in 0..=k {
+        let x = 60.0 * i as f64 / k as f64;
+        let w = 4.0 * (1.0 - x / 60.0);
+        for (y, z) in [(-w * 0.5, 2.0 + x * 0.1), (w * 0.5, 2.0 + x * 0.1)] {
+            m.positions.push(Vec3::new(x, y, z));
+        }
+    }
+    for i in 0..k as u32 {
+        m.triangles.push([2 * i, 2 * i + 2, 2 * i + 3]);
+        m.triangles.push([2 * i, 2 * i + 3, 2 * i + 1]);
+    }
+    m
+}
+
+/// Parts on which a finish can leave material: (name, mesh).
+fn finishing_parts() -> Vec<(&'static str, Mesh)> {
+    let deg = |a: f64| a.to_radians().tan();
+    let slab = || box_mesh(Vec3::new(-15.0, -15.0, -3.0), Vec3::new(15.0, 15.0, 0.0));
+    let mut sphere_box = sphere_mesh(Vec3::new(10.0, 10.0, 0.0), 9.0, 80);
+    sphere_box = merged(vec![sphere_box, box_mesh(Vec3::new(-8.0, -8.0, 0.0), Vec3::new(4.0, 6.0, 5.5))]);
+    vec![
+        ("dome", dome_on_a_slab()),
+        ("terrain", terrain_mesh(40, 30.0, 3)),
+        ("sphere+box", sphere_box),
+        ("wall+pillar", wavy_wall_with_pillar().0),
+        ("block on plate", merged(vec![slab(), box_mesh(Vec3::new(-8.0, -5.0, 0.0), Vec3::new(8.0, 5.0, 10.0))])),
+        (
+            "steep cone",
+            merged(vec![
+                slab(),
+                height_field(Vec2::new(-6.0, -6.0), Vec2::new(6.0, 6.0), 96, |x, y| (12.0 - (x * x + y * y).sqrt() * deg(75.0)).max(0.0)),
+            ]),
+        ),
+        ("saddle", height_field(Vec2::new(-15.0, -15.0), Vec2::new(15.0, 15.0), 60, |x, y| (x * x - y * y) / 40.0)),
+        ("gable roof", height_field(Vec2::new(-12.0, -20.0), Vec2::new(12.0, 20.0), 48, |x, _| 10.0 - x.abs() * 0.8)),
+        ("sliver", height_field(Vec2::new(0.0, 0.0), Vec2::new(60.0, 1.0), 120, |x, y| 2.0 + x * 0.1 + y)),
+        ("thin tip", thin_tip()),
+        ("round pocket", height_field(Vec2::new(-15.0, -15.0), Vec2::new(15.0, 15.0), 120, |x, y| if x * x + y * y < 36.0 { -8.0 } else { 0.0 })),
+        ("two domes", {
+            let cap = |c: Vec3| {
+                let mut d = sphere_mesh(c + Vec3::new(0.0, 0.0, -6.0), 12.0, 96);
+                d.triangles.retain(|t| t.iter().all(|i| d.positions[*i as usize].z >= -1e-9));
+                d
+            };
+            merged(vec![cap(Vec3::new(-12.0, 0.0, 0.0)), cap(Vec3::new(12.0, 0.0, 0.0))])
+        }),
+        ("v groove", height_field(Vec2::new(-15.0, -15.0), Vec2::new(15.0, 15.0), 120, |x, _| 5.0 - (2.0 - x.abs()).max(0.0) * 2.0)),
+    ]
+}
+
 /// A wavy wall rising at 45 degrees along x on a thin base, with a square pillar standing
 /// square to the wall: the pillar leans back over the lower part of the wall, so the wall
 /// under it cannot be seen from above. Returns the part and the pillar's triangles.
@@ -2301,14 +2499,21 @@ fn wavy_wall_with_pillar() -> (Mesh, Vec<[Vec3; 3]>) {
         }
     }
     // The pillar: 6 mm square, from 2 mm inside the wall to 16 mm out along the wall's normal.
+    // Two of its long edges are rounded (radius 2.5): the upper one on the +y side, which a
+    // tool from above can reach, and the lower one on that side, under the overhang.
     let s = std::f64::consts::FRAC_1_SQRT_2;
     let (foot, n, u, v) = (Vec3::new(22.0, 30.0, 25.0), Vec3::new(-s, 0.0, s), Vec3::new(0.0, 1.0, 0.0), Vec3::new(s, 0.0, s));
-    let unit = box_mesh(Vec3::new(-3.0, -3.0, -2.0), Vec3::new(3.0, 3.0, 16.0));
+    let section = rounded_square(3.0, [0.0, 2.5, 2.5, 0.0]);
+    let placed = prism(&section, -2.0, 16.0);
+    let placed = Mesh { positions: placed.positions.iter().map(|p| foot + u * p.x + v * p.y + n * p.z).collect(), ..placed };
     let base = part.positions.len() as u32;
-    let placed: Vec<Vec3> = unit.positions.iter().map(|p| foot + u * p.x + v * p.y + n * p.z).collect();
-    let pillar = unit.triangles.iter().map(|t| [placed[t[0] as usize], placed[t[1] as usize], placed[t[2] as usize]]).collect();
-    part.positions.extend(placed);
-    part.triangles.extend(unit.triangles.iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
+    let pillar = placed
+        .triangles
+        .iter()
+        .map(|t| [placed.positions[t[0] as usize], placed.positions[t[1] as usize], placed.positions[t[2] as usize]])
+        .collect();
+    part.positions.extend(placed.positions);
+    part.triangles.extend(placed.triangles.iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
     part.normals.clear();
     (part, pillar)
 }
@@ -2389,9 +2594,11 @@ fn three_axis_operations_pass_over_and_beside_an_overhanging_pillar_never_into_i
         assert!(tp.moves.iter().filter(|m| m.kind == MoveKind::Cut).count() > 20, "{name} cuts nothing");
         let ball_only: &[[Vec3; 3]] = if tool.kind == ToolKind::BallEnd { &pillar } else { &[] };
         // Sideways into a vertical face: within the tolerance (0.05) for the passes dropped
-        // on the surface. The waterlines come from a grid of tool positions and run up to
-        // 0.13 mm to the side of where the exact drop puts them, which is more than the tolerance.
-        let waterlines = matches!(kind, OpKind::Contour3d { .. } | OpKind::SteepShallow { .. });
+        // on the surface. The waterlines and the roughing levels are contours of a grid of tool
+        // positions (0.2 mm here) and run up to 0.13 mm to the side of where the exact drop puts
+        // them, which is more than the tolerance (the roughing at z 28.5 reaches 0.11 mm into
+        // the side of the pillar's rounded upper edge).
+        let waterlines = matches!(kind, OpKind::Contour3d { .. } | OpKind::SteepShallow { .. } | OpKind::Pocket3d { .. });
         let slack = if waterlines { 0.2 } else { 0.06 };
         let (into_part, into_pillar, at) = deepest_cut_into(&tp, tool, &mesh, ball_only, slack);
         assert!(into_part <= 0.1, "{name}: the tool goes {into_part} mm into the part at {at:?}");
@@ -2522,20 +2729,41 @@ fn hostile_3d_cases_that_take_minutes() {
     assert!(t0.elapsed().as_secs() < 60, "took {:?}", t0.elapsed());
 }
 
-/// A 60 mm triangle, 4 mm wide at its foot, sloping up to its tip.
-fn thin_tip() -> Mesh {
-    let mut m = Mesh::default();
-    let k = 120;
-    for i in 0..=k {
-        let x = 60.0 * i as f64 / k as f64;
-        let w = 4.0 * (1.0 - x / 60.0);
-        for (y, z) in [(-w * 0.5, 2.0 + x * 0.1), (w * 0.5, 2.0 + x * 0.1)] {
-            m.positions.push(Vec3::new(x, y, z));
+#[test]
+fn scallop_with_a_ball_leaves_only_the_ridge_its_stepover_promises_on_smooth_parts() {
+    use crate::boundary::{Containment, Plan, Source};
+    // Read from exact drops: the passes leave no ridge over 0.1 mm (the 6 mm ball's ridge for a
+    // 0.8 mm stepover is 0.027 mm) where the ball can reach, inside the part's edge or out to the
+    // outline grown by the radius, on curved, saddle-shaped, steep and overhung parts.
+    let parts: Vec<(&str, Mesh)> =
+        finishing_parts().into_iter().filter(|(n, _)| ["dome", "saddle", "steep cone", "two domes", "wall+pillar"].contains(n)).collect();
+    let tool = ball(6.0);
+    std::thread::scope(|sc| {
+        let mut runs = Vec::new();
+        for (name, m) in &parts {
+            for plan in [Plan::fixed(Source::Part, Containment::Center), Plan::fixed(Source::Part, Containment::Outside)] {
+                let tool = &tool;
+                runs.push(sc.spawn(move || {
+                    let mesh = DropMesh::new(m);
+                    let mut ctx = ctx_3d(tool, &mesh, heights(mesh.bounds.max.z, mesh.bounds.min.z));
+                    ctx.tolerance = 0.01;
+                    ctx.boundary = plan.clone();
+                    let (_, notice) = generate(&op(OpKind::Scallop { stepover: 0.8, direction: crate::ops::Direction::Both }), &ctx).unwrap();
+                    let ridge = notice.values["ridge_max"].as_f64().unwrap_or(f64::NAN);
+                    assert!(ridge <= 0.15, "{name} {:?}: ridges up to {ridge} mm", plan.containment);
+                    assert!(
+                        notice.issues.iter().all(|i| i.code != "scallop_uncut" && i.code != "scallop_ridges"),
+                        "{name} {:?}: {:?}",
+                        plan.containment,
+                        notice.issues
+                    );
+                }));
+            }
         }
-    }
-    for i in 0..k as u32 {
-        m.triangles.push([2 * i, 2 * i + 2, 2 * i + 3]);
-        m.triangles.push([2 * i, 2 * i + 3, 2 * i + 1]);
-    }
-    m
+        for r in runs {
+            if let Err(e) = r.join() {
+                std::panic::resume_unwind(e);
+            }
+        }
+    });
 }

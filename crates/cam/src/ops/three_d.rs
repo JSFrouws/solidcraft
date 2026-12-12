@@ -848,7 +848,7 @@ pub(crate) fn scallop_with(op: &Operation, ctx: &Context, stepover: f64, directi
             None => grown,
         }
     } else {
-        boundary
+        boundary.clone()
     };
     let surf = Surface { boundary: held, map: HeightMap { origin: b.min, cell: 1.0, nx: 1, ny: 1, z: vec![BLOCKED] }, floor };
     let mut passes: Vec<Pass> = Vec::new();
@@ -869,6 +869,59 @@ pub(crate) fn scallop_with(op: &Operation, ctx: &Context, stepover: f64, directi
             passes.push(Pass { points: piece, closed: false });
         }
     }
+    // Where the area is narrower than a stepover no ring runs: the tool follows its edges.
+    let thin = rings.thin_edges(&boundary, stepover, grow.spacing, ctx.tolerance)?;
+    for piece in &thin {
+        for points in drop_polyline(ctx, &surf, &vtool, piece, step, None) {
+            passes.push(Pass { points, closed: false });
+        }
+    }
+    if !thin.is_empty() {
+        notice.value("thin_edges", thin.len());
+    }
+    // What the passes leave standing, read from exact drops: ridges higher than the stepover
+    // leaves on a flat (on ground too rough or steep for the rings, or where a flat bottom
+    // steps down a slope), or a place no pass reaches. Over the stock only, as far as the
+    // boundary lets the tool's centre go.
+    let flat_ridge = vtool.profile(stepover * 0.5);
+    let limit = (flat_ridge * 3.0).max(0.1);
+    let stock = ctx.stock_outline().into_iter().find(|p| polyline::is_ccw(p));
+    let area = match stock.filter(|_| plan.clip_to_stock) {
+        Some(clip) => {
+            polyline::normalize_set(&boundary.iter().map(|p| crate::boundary::clip_convex(p, &clip)).filter(|p| p.len() >= 3).collect::<Vec<_>>())
+        }
+        None => boundary.clone(),
+    };
+    let centres = if reach > 0.0 { offset::offset_set(&boundary, reach, ctx.tolerance.max(1e-3))? } else { boundary.clone() };
+    let surface = |p: Vec2| ctx.model.and_then(|m| m.drop(&needle, &crate::frame::Frame::IDENTITY, p, floor)).map(|c| c.z);
+    if let Some(Standing { highest: h, at, over, unreached, unreached_at }) =
+        left_standing(&passes, &vtool, &area, &centres, (stepover * 0.5).max(0.1), limit, &eval, &surface)
+    {
+        notice.value("ridge_max", r3(h));
+        notice.value("ridge_area", r3(over));
+        let warned = notice.issues.iter().any(|i| i.code == "scallop_uncut");
+        if let Some(p) = unreached_at.filter(|_| unreached >= stepover * stepover && !warned) {
+            notice.issue(
+                Issue::warning(
+                    "scallop_uncut",
+                    format!("an area is left uncut: {unreached:.1} mm² of the part is out of every pass's reach, as at ({:.2}, {:.2}) (a smaller stepover, or Parallel for this area)", p.x, p.y),
+                )
+                .parameter("stepover", r3(stepover)),
+            );
+        } else if over >= 4.0 * stepover * stepover {
+            let hint = if ball { "a smaller stepover" } else { "a smaller stepover, or a ball end mill on slopes" };
+            notice.issue(
+                Issue::warning(
+                    "scallop_ridges",
+                    format!(
+                        "ridges up to {h:.2} mm are left over {over:.1} mm² (the highest at ({:.2}, {:.2})), where this stepover leaves {flat_ridge:.3} mm on a flat: {hint}",
+                        at.x, at.y
+                    ),
+                )
+                .parameter("stepover", r3(stepover)),
+            );
+        }
+    }
     let lk = linker(op, ctx);
     let mut tp = Toolpath::new();
     // From ring to ring, and from one area to the next where it is close by, the tool stays on
@@ -878,6 +931,157 @@ pub(crate) fn scallop_with(op: &Operation, ctx: &Context, stepover: f64, directi
     notice.value("passes", passes.len());
     notice.value("rings", rings.levels.len());
     Ok((tp, notice))
+}
+
+/// Most points the check of what the passes leave standing samples.
+const MAX_STANDING_SAMPLES: usize = 250_000;
+/// Most pass points that check reads.
+const MAX_STANDING_PASS_POINTS: usize = 4_000_000;
+
+/// What the passes leave standing over `area`, sampled on a grid `spacing` apart (widened on a
+/// large area).
+pub(crate) struct Standing {
+    /// The highest ridge (mm, square to the surface) and where it is.
+    pub highest: f64,
+    pub at: Vec2,
+    /// The area (mm²) under ridges over the limit, and the area no pass reaches.
+    pub over: f64,
+    pub unreached: f64,
+    /// A point no pass reaches.
+    pub unreached_at: Option<Vec2>,
+}
+
+/// What the passes leave standing ([`Standing`]). At each point the tool's bottom, swept along
+/// every pass within its reach, stays some height above the lowest the tool's bottom gets there
+/// from any position the boundary allows its centre (`centres`); that height, square to the
+/// surface, is what the passes leave. Only the part's surface counts (`surface`, the height
+/// under a point), where a tool can get near it: not the air beside a wall, nor a corner
+/// tighter than the tool. A point no pass reaches counts the tool's radius.
+pub(crate) fn left_standing(
+    passes: &[Pass],
+    tool: &crate::tool::Tool,
+    area: &[Poly],
+    centres: &[Poly],
+    spacing: f64,
+    limit: f64,
+    eval: &(dyn Fn(Vec2) -> (Vec3, Vec3) + Sync),
+    surface: &(dyn Fn(Vec2) -> Option<f64> + Sync),
+) -> Option<Standing> {
+    let r = tool.radius();
+    let b = polyline::bounds_of(area);
+    let size = b.max - b.min;
+    if !(r > 0.0 && spacing > 0.0 && size.x.is_finite() && size.y.is_finite()) {
+        return None;
+    }
+    let spacing = spacing.max((size.x * size.y / MAX_STANDING_SAMPLES as f64).sqrt());
+    // The passes' points, at most half the spacing apart (farther on long passes), in buckets a
+    // tool radius wide.
+    let total: f64 = passes.iter().flat_map(|p| p.points.windows(2)).map(|w| w[0].dist(w[1])).sum();
+    let along = (spacing * 0.5).max(r * 1e-3).max(total / MAX_STANDING_PASS_POINTS as f64);
+    let mut points: Vec<Vec3> = Vec::new();
+    for pass in passes {
+        for w in pass.points.windows(2) {
+            let n = ((w[0].dist(w[1]) / along).ceil() as usize).clamp(1, MAX_STANDING_PASS_POINTS);
+            points.extend((0..n).map(|k| w[0].lerp(w[1], k as f64 / n as f64)));
+        }
+        points.extend(pass.points.last().copied());
+    }
+    let (cx, cy) = (((size.x + 2.0 * r) / r).ceil() as usize + 1, ((size.y + 2.0 * r) / r).ceil() as usize + 1);
+    if cx.saturating_mul(cy) > 4 * MAX_STANDING_SAMPLES {
+        return None;
+    }
+    let origin = b.min - Vec2::new(r, r);
+    let mut buckets: Vec<Vec<Vec3>> = vec![Vec::new(); cx * cy];
+    let cell = |x: f64, y: f64| (((x - origin.x) / r).floor() as i64, ((y - origin.y) / r).floor() as i64);
+    for q in points {
+        let (i, j) = cell(q.x, q.y);
+        if i >= 0 && j >= 0 && (i as usize) < cx && (j as usize) < cy {
+            buckets[j as usize * cx + i as usize].push(q);
+        }
+    }
+    let (nx, ny) = ((size.x / spacing) as usize + 1, (size.y / spacing) as usize + 1);
+    let at = |i: usize, j: usize| b.min + Vec2::new((i as f64 + 0.5) * spacing, (j as f64 + 0.5) * spacing);
+    let rows: Vec<usize> = (0..ny).collect();
+    // Where the tool comes to rest at every point of the grid.
+    let rest: Vec<Vec<(Vec3, Vec3)>> = crate::par::map(&rows, |j| (0..nx).map(|i| eval(at(i, *j))).collect());
+    let allowed: Vec<Vec<bool>> = crate::par::map(&rows, |j| (0..nx).map(|i| polyline::set_contains(centres, at(i, *j))).collect());
+    // The lowest the tool's bottom gets over a point from any point of the grid within reach:
+    // what the passes could leave at best, where a hollow is reached by the side of the tool.
+    let k = ((r / spacing).ceil() as usize).min(24);
+    let stride = ((r / spacing / k as f64).ceil() as usize).max(1);
+    let best_at = |i: usize, j: usize| {
+        let p = at(i, j);
+        let mut lo = if allowed[j][i] { rest[j][i].0.z } else { f64::INFINITY };
+        let span = (k * stride) as i64;
+        let mut dj = -span;
+        while dj <= span {
+            let mut di = -span;
+            while di <= span {
+                let (a, c) = (i as i64 + di, j as i64 + dj);
+                if a >= 0 && c >= 0 && (a as usize) < nx && (c as usize) < ny && allowed[c as usize][a as usize] {
+                    let q = rest[c as usize][a as usize].0;
+                    let d = Vec2::new(q.x - p.x, q.y - p.y).len();
+                    if d <= r {
+                        lo = lo.min(q.z + tool.profile(d));
+                    }
+                }
+                di += stride as i64;
+            }
+            dj += stride as i64;
+        }
+        lo
+    };
+    let per_row = crate::par::map(&rows, |j| {
+        let mut best: Option<(f64, Vec2)> = None;
+        let (mut over, mut unreached, mut unreached_at) = (0usize, 0usize, None);
+        for (i, (_, normal)) in rest[*j].iter().enumerate() {
+            let p = at(i, *j);
+            if !polyline::set_contains(area, p) {
+                continue;
+            }
+            let (ci, cj) = cell(p.x, p.y);
+            let mut lowest = f64::INFINITY;
+            for dj in -1..=1 {
+                for di in -1..=1 {
+                    let (a, c) = (ci + di, cj + dj);
+                    if a < 0 || c < 0 || a as usize >= cx || c as usize >= cy {
+                        continue;
+                    }
+                    for q in &buckets[c as usize * cx + a as usize] {
+                        let d = Vec2::new(q.x - p.x, q.y - p.y).len();
+                        if d <= r {
+                            lowest = lowest.min(q.z + tool.profile(d));
+                        }
+                    }
+                }
+            }
+            // (Below the surface only where the point lies on a wall, seen from the side.)
+            let ideal = best_at(i, *j);
+            if !surface(p).is_some_and(|z| ideal.is_finite() && ideal - z < r * 0.5 && ideal > z - limit) {
+                continue;
+            }
+            let h = if lowest.is_finite() {
+                ((lowest - ideal) * normal.z.abs()).max(0.0)
+            } else {
+                unreached += 1;
+                unreached_at = Some(p);
+                r
+            };
+            if h > limit {
+                over += 1;
+            }
+            if best.is_none_or(|(w, _)| h > w) {
+                best = Some((h, p));
+            }
+        }
+        (best, over, unreached, unreached_at)
+    });
+    let cell = spacing * spacing;
+    let over = per_row.iter().map(|r| r.1).sum::<usize>() as f64 * cell;
+    let unreached = per_row.iter().map(|r| r.2).sum::<usize>() as f64 * cell;
+    let unreached_at = per_row.iter().find_map(|r| r.3);
+    let (highest, at) = per_row.into_iter().filter_map(|r| r.0).max_by(|a, b| a.0.total_cmp(&b.0))?;
+    Some(Standing { highest, at, over, unreached, unreached_at })
 }
 
 fn pencil(op: &Operation, ctx: &Context, min_angle_deg: f64, passes_n: u32, stepover: f64) -> Result<(Toolpath, Notice)> {
