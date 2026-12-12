@@ -2624,6 +2624,37 @@ fn three_axis_operations_pass_over_and_beside_an_overhanging_pillar_never_into_i
     });
 }
 
+#[test]
+fn the_simulation_reports_the_part_under_its_own_overhang() {
+    // The wall under the tilted pillar faces up, but the pillar stands over it: no tool along
+    // z reaches it, and the top view the uncut check reads shows only the pillar.
+    // The test part is laid over its base plate, not joined to it, so the plate's top counts as
+    // hidden too: what the pillar adds is the difference (its triangles come last).
+    let (part, pillar) = wavy_wall_with_pillar();
+    let mut wall = part.clone();
+    wall.triangles.truncate(part.triangles.len() - pillar.len());
+    let mesh = DropMesh::new(&part);
+    let (area, at) = crate::simulate::hidden(&mesh, None, 0.2, 0.05);
+    let (plate, _) = crate::simulate::hidden(&DropMesh::new(&wall), None, 0.2, 0.05);
+    // The pillar reaches 11.3 mm out over the wall and is 6 mm wide; the wall under it slopes
+    // at 45 degrees, and the pillar's own sides are under its upper half.
+    let under = area - plate;
+    assert!(under > 60.0 && under < 400.0, "{under} mm² hidden by the pillar");
+    let rep = crate::simulate::SimulationReport { hidden_area_mm2: area, hidden_at: at, ..Default::default() };
+    assert!(rep.notice().issues.iter().any(|i| i.code == "undercut"));
+    // Within a footprint that leaves the pillar out, and on parts with no overhang: nothing.
+    // (Only the parts of one surface: the others are meshes laid over each other, not joined,
+    // so a face of one under another counts.)
+    let aside = solidcraft_geom::Aabb2 { min: Vec2::new(30.0, 0.0), max: Vec2::new(40.0, 60.0) };
+    let wall_only = crate::simulate::hidden(&DropMesh::new(&wall), Some(&aside), 0.2, 0.05).0;
+    assert!((crate::simulate::hidden(&mesh, Some(&aside), 0.2, 0.05).0 - wall_only).abs() < 0.5);
+    let one_surface = ["terrain", "saddle", "gable roof", "sliver", "thin tip", "round pocket", "two domes", "v groove"];
+    for (name, part) in finishing_parts().into_iter().filter(|(n, _)| one_surface.contains(n)) {
+        let (area, at) = crate::simulate::hidden(&DropMesh::new(&part), None, 0.2, 0.05);
+        assert!(area < 0.5, "{name}: {area} mm² hidden, as at {at:?}");
+    }
+}
+
 /// Every 3D kind with all its numbers set to `v`.
 fn three_d_kinds(v: f64) -> Vec<(&'static str, OpKind)> {
     use crate::ops::Direction as D;

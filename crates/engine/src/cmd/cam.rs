@@ -2683,6 +2683,10 @@ fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
     total.rest_on_part_mm3 = final_rep.rest_on_part_mm3;
     total.rest_on_part_max_mm = final_rep.rest_on_part_max_mm;
     (total.uncut_area_mm2, total.uncut_at) = cam::simulate::uncut(&stock, &start_z, &model_map, tol);
+    // What lies under the part's own overhangs: the uncut check sees only the top view.
+    let sb = shape.bounds();
+    let footprint = solidcraft_geom::Aabb2 { min: Vec2::new(sb.min.x, sb.min.y), max: Vec2::new(sb.max.x, sb.max.y) };
+    (total.hidden_area_mm2, total.hidden_at) = cam::simulate::hidden(&model, Some(&footprint), cell, tol);
     total.gouge_cells = final_rep.gouge_cells;
     total.gouge_max_mm = final_rep.gouge_max_mm;
     let mut notice = total.notice();

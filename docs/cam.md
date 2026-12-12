@@ -137,7 +137,11 @@ feeds, tool changer, collets, rotary capacity, laser module) and the bodies and 
 
 `cam.simulate` sweeps every generated operation of a setup through a Z-map of the stock
 (3-axis moves cut; tilted moves are checked for shank, holder and fixture collisions) and reports
-removed volume, material left above the model, gouges, and rapids through stock. During
+removed volume, material left above the model, gouges, and rapids through stock. The Z-map
+sees the part from above, so the setup's total also gives `hidden_area_mm2`: the part's surface
+facing the setup (up or sideways) with the part's own material straight over it, as under a
+tilted pillar. No tool along z reaches it. Over 4 mm², the notice warns with `undercut` and
+says where. During
 `cam.generate` the same stock is carried from operation to operation, so an operation with
 `rest_machining: true` only cuts where material is left.
 

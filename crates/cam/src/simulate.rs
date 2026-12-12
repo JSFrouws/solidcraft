@@ -412,6 +412,14 @@ pub struct SimulationReport {
     /// such column (x, y, how high).
     pub uncut_area_mm2: f64,
     pub uncut_at: Option<Vec3>,
+    /// The part's surface facing this setup (up or sideways) with the part's own material
+    /// straight above it: under an overhang, out of reach of a tool along z, so no 3-axis
+    /// operation of this setup cuts it, and the uncut check (which sees the part from above)
+    /// cannot tell. Area (mm²) and a point on it (x, y, z) under the most material.
+    #[serde(default)]
+    pub hidden_area_mm2: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_at: Option<Vec3>,
     /// Cells cut below the model's surface by more than the tolerance.
     pub gouge_cells: usize,
     pub gouge_max_mm: f64,
@@ -733,6 +741,70 @@ pub fn uncut(stock: &StockMap, start: &[f64], model: &HeightMap, tol: f64) -> (f
     (cells as f64 * stock.map.cell * stock.map.cell, at)
 }
 
+/// Surface samples for [`hidden`] at most.
+const MAX_HIDDEN_SAMPLES: f64 = 400_000.0;
+
+/// The part's surface facing up or sideways (normal at most a little below horizontal) that
+/// has the part's own material straight above it, within `footprint` when given: where a tool
+/// along z cannot reach. Each triangle is sampled about every `spacing` mm (coarser on a big
+/// part); a sample counts when the topmost surface straight over it (from 2 µm out along its
+/// normal, so a wall is not under its own top) stands more than `tol` above it. Returns the area (mm²) and the sample under the most
+/// material.
+pub fn hidden(model: &DropMesh, footprint: Option<&Aabb2>, spacing: f64, tol: f64) -> (f64, Option<Vec3>) {
+    let facing: Vec<usize> = (0..model.tris.len()).filter(|k| model.normals.get(*k).is_some_and(|n| n.z >= -0.05)).collect();
+    let area = |t: &[Vec3; 3]| (t[1] - t[0]).cross(t[2] - t[0]).len() * 0.5;
+    let total: f64 = facing.iter().filter_map(|k| model.tris.get(*k)).map(area).sum();
+    if !(total.is_finite() && total > 0.0) {
+        return (0.0, None);
+    }
+    let spacing = spacing.max((total / MAX_HIDDEN_SAMPLES).sqrt()).max(1e-3);
+    let needle = Tool::new(0, "needle", crate::tool::ToolKind::FlatEnd, 1e-3);
+    let floor = model.bounds.min.z - 1.0;
+    let found = crate::par::map(&facing, |k| {
+        let (Some(t), Some(n)) = (model.tris.get(*k), model.normals.get(*k)) else { return (0.0, None) };
+        // Straight up from just beside the face, out along its normal: a wall's own top is not
+        // over it, and the step is too small to cross a crease onto a steeper face.
+        let h = Vec2::new(n.x, n.y);
+        let side = if h.len() > 1e-9 { h * (2e-3 / h.len()) } else { Vec2::new(0.0, 0.0) };
+        let a = area(t);
+        let longest = (t[1] - t[0]).len().max((t[2] - t[1]).len()).max((t[0] - t[2]).len());
+        let m = (longest / spacing).ceil().clamp(1.0, 64.0) as usize;
+        let piece = a / (m * m) as f64;
+        let (mut hid, mut deepest): (f64, Option<(f64, Vec3)>) = (0.0, None);
+        // The centroids of the m² sub-triangles of a regular split.
+        for i in 0..m {
+            for j in 0..m - i {
+                for up in [false, true] {
+                    if up && i + j + 1 >= m {
+                        continue;
+                    }
+                    let (u, v) = if up {
+                        ((i as f64 + 2.0 / 3.0) / m as f64, (j as f64 + 2.0 / 3.0) / m as f64)
+                    } else {
+                        ((i as f64 + 1.0 / 3.0) / m as f64, (j as f64 + 1.0 / 3.0) / m as f64)
+                    };
+                    let q = t[0] + (t[1] - t[0]) * u + (t[2] - t[0]) * v;
+                    if footprint.is_some_and(|f| !f.contains(Vec2::new(q.x, q.y))) {
+                        continue;
+                    }
+                    let Some(top) = model.drop_z(&needle, Vec2::new(q.x, q.y) + side, floor) else { continue };
+                    let cover = top.z - q.z;
+                    if cover > tol {
+                        hid += piece;
+                        if deepest.is_none_or(|(c, _)| cover > c) {
+                            deepest = Some((cover, q));
+                        }
+                    }
+                }
+            }
+        }
+        (hid, deepest)
+    });
+    let area = found.iter().map(|f| f.0).sum();
+    let at = found.iter().filter_map(|f| f.1).max_by(|a, b| a.0.total_cmp(&b.0)).map(|d| d.1);
+    (area, at)
+}
+
 impl SimulationReport {
     pub fn notice(&self) -> Notice {
         let mut n = Notice::new(format!(
@@ -781,6 +853,22 @@ impl SimulationReport {
                 )
                 .limit(r3(p.z))
                 .suggest(serde_json::json!({"uncut_at": [r3(p.x), r3(p.y)]})),
+            );
+        }
+        if self.hidden_area_mm2 > 0.0 {
+            n.value("hidden_area_mm2", r3(self.hidden_area_mm2));
+        }
+        if let Some(p) = self.hidden_at.filter(|_| self.hidden_area_mm2 > UNCUT_WARN_MM2) {
+            n.issue(
+                Issue::warning(
+                    "undercut",
+                    format!(
+                        "{:.0} mm² of the part's surface lies under its own overhangs, as at x {:.2}, y {:.2}, z {:.2}: no tool along z reaches it, \
+                         so this setup leaves it uncut; a setup from another side, a tilted tool or an undercut cutter reaches it",
+                        self.hidden_area_mm2, p.x, p.y, p.z
+                    ),
+                )
+                .suggest(serde_json::json!({"hidden_at": [r3(p.x), r3(p.y), r3(p.z)]})),
             );
         }
         if self.rapid_collisions > 0 {
