@@ -25,6 +25,28 @@ const MAX_SEGMENTS: usize = 2_000_000;
 
 /// Offsets a normalized region by `d` with chord tolerance `tol`. The result is normalized.
 pub fn offset_set(set: &[Poly], d: f64, tol: f64) -> Result<Vec<Poly>> {
+    let out = offset_unchecked(set, d, tol)?;
+    // A shrink that lost more area than any shrink by `|d|` can (a loop the stitching could not
+    // close, around a thin tip) would drop a whole area without a word, and every operation
+    // inside it with it. Each area is shrunk again on its own, with the step or the tolerance
+    // nudged, or on a grid.
+    if d >= 0.0 || !lost_more_area_than_offset_can(set, &out, -d, tol) {
+        return Ok(out);
+    }
+    let mut parts: Vec<Poly> = Vec::new();
+    for comp in components(&polyline::normalize_set(set)) {
+        let Some(done) = shrink_checked(&comp, -d, tol).or_else(|| shrink_on_grid(&comp, -d, tol)) else {
+            return Err(CamError::Geometry(
+                "an inward offset lost part of the region it was shrinking (the outline is too jagged to offset): try a slightly different stepover or tolerance".into(),
+            ));
+        };
+        parts.extend(done);
+    }
+    Ok(polyline::normalize_set(&parts))
+}
+
+/// [`offset_set`] without the check that a shrink kept what it should.
+fn offset_unchecked(set: &[Poly], d: f64, tol: f64) -> Result<Vec<Poly>> {
     if !(d.is_finite() && tol.is_finite() && tol > 0.0) {
         return Err(CamError::Param("offset distance and tolerance must be finite, tolerance positive".into()));
     }
@@ -401,6 +423,11 @@ fn stitch(segs: &[(Vec2, Vec2)], tol: f64) -> Vec<Poly> {
 /// step, plus a sector of `step` at each concave corner (the region stays on the left of
 /// every loop of a normalized set, so a right turn is a concave corner).
 pub(crate) fn lost_more_than_offset_can(from: &[Poly], to: &[Poly], step: f64, tol: f64) -> bool {
+    lost_more_area_than_offset_can(from, to, step, tol) || deep_point_lost(from, to, step, tol)
+}
+
+/// The area half of [`lost_more_than_offset_can`], which is cheap.
+fn lost_more_area_than_offset_can(from: &[Poly], to: &[Poly], step: f64, tol: f64) -> bool {
     let mut bound = 0.0;
     for p in from {
         let n = p.len();
@@ -415,7 +442,7 @@ pub(crate) fn lost_more_than_offset_can(from: &[Poly], to: &[Poly], step: f64, t
         }
     }
     let lost = polyline::set_area(from) - polyline::set_area(to);
-    lost > bound * 1.02 + tol || deep_point_lost(from, to, step, tol)
+    lost > bound * 1.02 + tol
 }
 
 /// Whether a point of `from` farther than `step` from its edge (with a margin for the offset's
@@ -573,7 +600,7 @@ fn shrink_checked(comp: &[Poly], step: f64, tol: f64) -> Option<Vec<Poly>> {
         (step * 1.004, tol * 2.0),
         (step * 0.996, tol * 4.0),
     ];
-    let mut found = tries.iter().find_map(|&(s, t)| offset_set(comp, -s, t).ok().filter(|n| !lost_more_than_offset_can(comp, n, s, tol)));
+    let mut found = tries.iter().find_map(|&(s, t)| offset_unchecked(comp, -s, t).ok().filter(|n| !lost_more_than_offset_can(comp, n, s, tol)));
     // Shrinking by a then b is shrinking by a + b: smaller steps meet different stitching.
     for parts in [2usize, 3, 5] {
         if found.is_some() {
@@ -583,7 +610,7 @@ fn shrink_checked(comp: &[Poly], step: f64, tol: f64) -> Option<Vec<Poly>> {
         let mut cur: Vec<Poly> = comp.to_vec();
         let mut ok = true;
         for _ in 0..parts {
-            match offset_set(&cur, -sub, tol) {
+            match offset_unchecked(&cur, -sub, tol) {
                 Ok(n) if !lost_more_than_offset_can(&cur, &n, sub, tol) => cur = n,
                 _ => {
                     ok = false;

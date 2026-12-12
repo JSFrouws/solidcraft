@@ -219,6 +219,24 @@ fn rectangle_offsets_grow_and_shrink() {
 }
 
 #[test]
+fn shrinking_a_thin_wedge_never_loses_it() {
+    // The outline of a 60 mm wedge, 4 mm wide at its foot. Shrunk by 0.05, 0.08 or 0.15 mm the
+    // loop round the tip could not be stitched, and the whole wedge was gone: an empty result
+    // and no error, and Scallop's passes along the tip with it.
+    let wedge = crate::boundary::silhouette(&DropMesh::new(&thin_tip()), 0.01).unwrap();
+    let area = polyline::set_area(&wedge);
+    let perimeter: f64 = wedge.iter().map(|p| polyline::perimeter(p)).sum();
+    for d in [0.01, 0.03, 0.05, 0.08, 0.1, 0.15, 0.2, 0.3, 0.4] {
+        let shrunk = offset_set(&wedge, -d, 0.01).unwrap();
+        let kept = polyline::set_area(&shrunk);
+        assert!(kept >= area - perimeter * d * 1.02 - 0.01, "shrunk by {d}: {kept:.2} of {area:.2} mm² kept");
+        // The tip is narrower than 2d for its last 30 d mm: the shrunk wedge ends there.
+        let tip = polyline::bounds_of(&shrunk).max.x;
+        assert!(tip >= 60.0 - 30.0 * d - 1.0, "shrunk by {d}: ends at {tip:.2}");
+    }
+}
+
+#[test]
 fn island_merges_into_wall_when_offset_closes_the_gap() {
     let outer = rect(Vec2::new(0.0, 0.0), Vec2::new(40.0, 40.0));
     let island: Vec<Vec2> = rect(Vec2::new(16.0, 16.0), Vec2::new(24.0, 24.0)).into_iter().rev().collect();
@@ -2502,4 +2520,22 @@ fn hostile_3d_cases_that_take_minutes() {
         OpKind::Radial { angle_step_deg: 1.0, center: Some(Vec2::new(1.0, 1.0)), inner_radius: 1.0 },
     );
     assert!(t0.elapsed().as_secs() < 60, "took {:?}", t0.elapsed());
+}
+
+/// A 60 mm triangle, 4 mm wide at its foot, sloping up to its tip.
+fn thin_tip() -> Mesh {
+    let mut m = Mesh::default();
+    let k = 120;
+    for i in 0..=k {
+        let x = 60.0 * i as f64 / k as f64;
+        let w = 4.0 * (1.0 - x / 60.0);
+        for (y, z) in [(-w * 0.5, 2.0 + x * 0.1), (w * 0.5, 2.0 + x * 0.1)] {
+            m.positions.push(Vec3::new(x, y, z));
+        }
+    }
+    for i in 0..k as u32 {
+        m.triangles.push([2 * i, 2 * i + 2, 2 * i + 3]);
+        m.triangles.push([2 * i, 2 * i + 3, 2 * i + 1]);
+    }
+    m
 }
