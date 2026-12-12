@@ -529,8 +529,8 @@ fn meets_fixture(fx: &DropMesh, tool: &Tool, prev: Option<Vec3>, m: &crate::tool
 }
 
 /// Simulates a toolpath against the stock map. Moves with the tool axis along z are swept;
-/// tilted moves are checked for collisions of the shank and holder against the model and
-/// fixtures. `model` is the model's Z-map on the stock grid (for gouges), when available.
+/// every move is checked for collisions of the shank and holder against the model, and
+/// against the fixtures. `model` is the model's Z-map on the stock grid (for gouges), when available.
 #[allow(clippy::too_many_arguments)]
 pub fn simulate(
     stock: &mut StockMap,
@@ -584,17 +584,6 @@ pub fn simulate(
             for m in &tp.moves {
                 if prev.is_some() && (m.axis - z).len() >= 1e-6 {
                     rep.checked_moves += 1;
-                    if let Some(mesh) = mesh {
-                        let shank_r = tool.radius_at(tool.flute_length + 0.01);
-                        if mesh.cylinder_hits(m.to, m.axis, shank_r, tool.flute_length, tool.overall_length, 0.0) {
-                            rep.shank_collisions += 1;
-                        }
-                        if tool.holder_diameter > 0.0
-                            && mesh.cylinder_hits(m.to, m.axis, tool.holder_diameter * 0.5, tool.overall_length, tool.overall_length + 50.0, 0.0)
-                        {
-                            rep.holder_collisions += 1;
-                        }
-                    }
                 }
                 if let Some(fx) = fixtures
                     && meets_fixture(fx, tool, prev, m, (m.axis - z).len() < 1e-6, tol)
@@ -603,6 +592,7 @@ pub fn simulate(
                 }
                 prev = Some(m.to);
             }
+            (rep.shank_collisions, rep.holder_collisions) = body_collisions(mesh, tool, tp, start, tol);
             return finish_report(stock, model, before, &start_z, tol, rep);
         }
     }
@@ -628,17 +618,6 @@ pub fn simulate(
                 }
             } else if !vertical {
                 rep.checked_moves += 1;
-                if let Some(mesh) = mesh {
-                    let shank_r = tool.radius_at(tool.flute_length + 0.01);
-                    if mesh.cylinder_hits(m.to, m.axis, shank_r, tool.flute_length, tool.overall_length, 0.0) {
-                        rep.shank_collisions += 1;
-                    }
-                    if tool.holder_diameter > 0.0
-                        && mesh.cylinder_hits(m.to, m.axis, tool.holder_diameter * 0.5, tool.overall_length, tool.overall_length + 50.0, 0.0)
-                    {
-                        rep.holder_collisions += 1;
-                    }
-                }
             }
         }
         if let Some(fx) = fixtures
@@ -649,7 +628,55 @@ pub fn simulate(
         prev = Some(m.to);
     }
     stock.cut_many(tool, &batch);
+    (rep.shank_collisions, rep.holder_collisions) = body_collisions(mesh, tool, tp, start, tol);
     finish_report(stock, model, before, &start_z, tol, rep)
+}
+
+/// How many moves bring the shank (above the flutes) or the holder (above the tool's overall
+/// length, when its diameter is set) into the model: (shank, holder). A tilted move is checked
+/// where it ends, as a 5-axis program's moves are short. A move along z is checked every
+/// millimetre along it, and may touch a face by `tol`.
+fn body_collisions(mesh: Option<&DropMesh>, tool: &Tool, tp: &Toolpath, start: Option<Vec3>, tol: f64) -> (usize, usize) {
+    let Some(mesh) = mesh.filter(|m| !m.is_empty()) else { return (0, 0) };
+    if !(tool.overall_length > tool.flute_length && tool.flute_length > 0.0) {
+        return (0, 0);
+    }
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    let shank_r = tool.radius_at(tool.flute_length + 0.01);
+    let holder_r = tool.holder_diameter * 0.5;
+    let mut spans: Vec<(Vec3, &crate::toolpath::Move)> = Vec::with_capacity(tp.moves.len());
+    let mut prev = start;
+    for m in &tp.moves {
+        if let Some(p) = prev {
+            spans.push((p, m));
+        }
+        prev = Some(m.to);
+    }
+    let hits = crate::par::map(&spans, |(from, m)| {
+        let tilted = (m.axis - z).len() >= 1e-6;
+        let (points, gap) = if tilted {
+            (vec![m.to], 0.0)
+        } else {
+            let n = ((m.to - *from).len() / 1.0).ceil().clamp(1.0, 10_000.0) as usize;
+            ((1..=n).map(|k| from.lerp(m.to, k as f64 / n as f64)).collect(), -tol)
+        };
+        // A shank no wider than the flutes is beside the part wherever they finish a wall, and
+        // in it by as much as they are where a pass cuts a corner within its tolerance: that
+        // is the flutes' doing, not the shank's. The shank counts where it is in the part and
+        // the top of the flutes is not, or where it is in by more than half a millimetre.
+        let flute_r = tool.radius_at(tool.flute_length);
+        let shank = shank_r > 0.0
+            && points.iter().any(|p| {
+                mesh.cylinder_hits(*p, m.axis, shank_r, tool.flute_length, tool.overall_length, gap)
+                    && (tilted
+                        || mesh.cylinder_hits(*p, m.axis, shank_r, tool.flute_length, tool.overall_length, gap - 0.5)
+                        || !mesh.cylinder_hits(*p, m.axis, flute_r, (tool.flute_length - shank_r).max(0.0), tool.flute_length, gap))
+            });
+        let holder =
+            holder_r > 0.0 && points.iter().any(|p| mesh.cylinder_hits(*p, m.axis, holder_r, tool.overall_length, tool.overall_length + 50.0, gap));
+        (shank, holder)
+    });
+    (hits.iter().filter(|h| h.0).count(), hits.iter().filter(|h| h.1).count())
 }
 
 /// The volumes, rest material, uncut area and gouges of a finished sweep.

@@ -136,8 +136,13 @@ feeds, tool changer, collets, rotary capacity, laser module) and the bodies and 
 ## Simulation
 
 `cam.simulate` sweeps every generated operation of a setup through a Z-map of the stock
-(3-axis moves cut; tilted moves are checked for shank, holder and fixture collisions) and reports
-removed volume, material left above the model, gouges, and rapids through stock. During
+(3-axis moves cut; tilted moves are checked for fixture collisions) and reports removed volume,
+material left above the model, gouges, and rapids through stock. Every move, 3-axis or tilted,
+is checked for the shank (above the flutes) and the holder (above the overall length, when its
+diameter is set) meeting the model (`shank_collision`, `holder_collision`). A 3-axis move is
+checked every millimetre along it, and may touch a face by the tolerance. A shank no wider than
+the flutes counts only where the top of the flutes is clear of the part, or where the shank is
+more than 0.5 mm in, so the flutes' own contact on a wall is not counted against it. During
 `cam.generate` the same stock is carried from operation to operation, so an operation with
 `rest_machining: true` only cuts where material is left.
 

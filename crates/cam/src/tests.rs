@@ -828,6 +828,47 @@ fn parallel_finishing_climbs_a_step_without_cutting_into_it() {
 }
 
 #[test]
+fn a_three_axis_finish_reports_a_shank_or_holder_that_meets_the_part() {
+    // Waterlines round a block 25 mm tall: the flutes run along its walls, and at the lower
+    // levels the parts above them reach the block too.
+    let mesh = DropMesh::new(&box_mesh(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 20.0, 25.0)));
+    let run = |tool: &Tool| {
+        let mut ctx = ctx_3d(tool, &mesh, heights(25.0, 0.0));
+        ctx.stock = StockShape::Box { min: Vec3::new(-8.0, -8.0, 0.0), max: Vec3::new(28.0, 28.0, 25.0) };
+        let o = op(OpKind::Contour3d {
+            stepdown: 5.0,
+            direction: Default::default(),
+            slope_min_deg: 0.0,
+            slope_max_deg: 90.0,
+            flat_area_detection: false,
+        });
+        let (tp, _) = generate(&o, &ctx).unwrap();
+        let mut stock = StockMap::new(&ctx.stock, 0.25).unwrap();
+        simulate(&mut stock, tool, &tp, None, None, Some(&mesh), None, 0.01).unwrap()
+    };
+    let mut tool = flat(6.0);
+    (tool.flute_length, tool.overall_length) = (10.0, 40.0);
+    // A shank as wide as the tool slides along the walls it finishes: no collision.
+    let rep = run(&tool);
+    assert_eq!((rep.shank_collisions, rep.holder_collisions), (0, 0), "{rep:?}");
+    // A shank 8 mm across is 1 mm into the wall wherever it is beside it: at the levels more
+    // than the flutes' length below the block's top.
+    tool.shank_diameter = 8.0;
+    let rep = run(&tool);
+    assert!(rep.shank_collisions > 0, "{rep:?}");
+    let notice = rep.notice();
+    assert!(notice.issues.iter().any(|i| i.code == "shank_collision"), "{:?}", notice.issues);
+    // A holder 20 mm across, 20 mm above the tip, reaches the block at the lowest levels; 40
+    // mm above it, never.
+    tool.shank_diameter = 6.0;
+    (tool.overall_length, tool.holder_diameter) = (20.0, 20.0);
+    let rep = run(&tool);
+    assert!(rep.holder_collisions > 0 && rep.shank_collisions == 0, "{rep:?}");
+    tool.overall_length = 40.0;
+    assert_eq!(run(&tool).holder_collisions, 0);
+}
+
+#[test]
 fn waterline_contours_of_a_box_are_rectangles_offset_by_the_radius() {
     let mesh = DropMesh::new(&box_mesh(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 20.0, 10.0)));
     let tool = flat(4.0);
