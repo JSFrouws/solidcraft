@@ -396,6 +396,43 @@ impl Rings {
         .max_by(|a, b| a.0.total_cmp(&b.0))
     }
 
+    /// Where the area is narrower than about a stepover (a thin tip, a sliver) no ring runs:
+    /// the first ring, half a stepover in, has lost it. These are the pieces of the area's edge,
+    /// a tenth of a stepover in, that keep farther than three quarters of a stepover from every
+    /// ring; the two edges of so narrow a part are less than a stepover apart, so passes along
+    /// them cover it. Open pieces, or a closed loop (its first point repeated) where a whole
+    /// loop of the edge has no ring near.
+    pub(crate) fn thin_edges(&self, boundary: &[Poly], stepover: f64, spacing: f64, tolerance: f64) -> Result<Vec<Vec<Vec2>>> {
+        let edge = offset::offset_set(boundary, -(stepover * 0.1).max(tolerance), tolerance.max(1e-4))?;
+        let all: Vec<Poly> = self.levels.iter().flatten().cloned().collect();
+        let grid = polyline::SegmentGrid::new(&all);
+        let mut out = Vec::new();
+        for p in polyline::normalize_set(&edge).iter().filter(|p| p.len() >= 3) {
+            let p = resample(p, spacing);
+            let n = p.len();
+            let far: Vec<bool> = crate::par::map(&p, |q| grid.distance(*q) > stepover * 0.75);
+            let Some(start) = (0..n).find(|i| !far[*i]) else {
+                out.push(p.iter().copied().chain(p.first().copied()).collect());
+                continue;
+            };
+            // The runs of far points, each with the near point at either end.
+            let mut run: Vec<Vec2> = Vec::new();
+            for k in 1..=n {
+                let i = (start + k) % n;
+                if far[i] {
+                    if run.is_empty() {
+                        run.push(p[(i + n - 1) % n]);
+                    }
+                    run.push(p[i]);
+                } else if !run.is_empty() {
+                    run.push(p[i]);
+                    out.push(std::mem::take(&mut run));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// The loops in cutting order, (level, index): from the boundary inward, each area cut to
     /// its middle before the next is begun (where a ring split in two, one half is finished
     /// first), so the tool is not carried back and forth between them at every ring.
