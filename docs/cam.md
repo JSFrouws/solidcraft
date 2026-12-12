@@ -142,7 +142,11 @@ is checked for the shank (above the flutes) and the holder (above the overall le
 diameter is set) meeting the model (`shank_collision`, `holder_collision`). A 3-axis move is
 checked every millimetre along it, and may touch a face by the tolerance. A shank no wider than
 the flutes counts only where the top of the flutes is clear of the part, or where the shank is
-more than 0.5 mm in, so the flutes' own contact on a wall is not counted against it. During
+more than 0.5 mm in, so the flutes' own contact on a wall is not counted against it. The Z-map
+sees the part from above, so the setup's total also gives `hidden_area_mm2`: the part's surface
+facing the setup (up or sideways) with the part's own material straight over it, as under a
+tilted pillar. No tool along z reaches it. Over 4 mm², the notice warns with `undercut` and
+says where. During
 `cam.generate` the same stock is carried from operation to operation, so an operation with
 `rest_machining: true` only cuts where material is left.
 
