@@ -1597,6 +1597,14 @@ fn cam_scene(sc: &mut GpuScene, app: &SolveApp) {
                 sc.line(w[0].to_f32(), w[1].to_f32(), todo, 1.0, false);
             }
         }
+        // The depth check (the moves `cam.simulate` reports as over_depth): each move in the
+        // error colour over everything, with a post standing over where it ends so a move a few
+        // mm long is found from afar.
+        let over = sc.color(c4(tk.error));
+        for (_, [a, b]) in p.over_depth.iter().filter(|(op, _)| !hidden.contains(op)) {
+            sc.line(a.to_f32(), b.to_f32(), over, 3.0, true);
+            sc.line(b.to_f32(), (*b + p.axis * p.over_depth_post_mm).to_f32(), over, 2.0, true);
+        }
     }
 }
 pub(crate) fn build_scene(app: &SolveApp) -> GpuScene {

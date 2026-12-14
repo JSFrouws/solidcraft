@@ -431,3 +431,9 @@ fn a_setups_origin_is_placed_on_the_stock_a_design_point_or_picked_on_the_model(
     let current = h.app.cam_editor.as_ref().unwrap().origin.current;
     assert!(current.is_none_or(|c| (c - far).len() > 1e-3), "{current:?}");
 }
+
+#[test]
+fn round_stock_starts_with_extra_past_both_ends_so_a_face_has_something_to_cut() {
+    let v = super::tagged_default("mode", "relative_cylinder");
+    assert!(v["start"].as_f64().is_some_and(|s| s > 0.0) && v["end"].as_f64().is_some_and(|e| e > 0.0), "{v}");
+}

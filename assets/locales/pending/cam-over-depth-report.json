@@ -1,0 +1,11 @@
+{
+  "en": {
+    "cam.sim_over_depth": "Cuts too deep: {count}, deepest {depth} mm"
+  },
+  "de": {
+    "cam.sim_over_depth": "Zu tiefe Schnitte: {count}, tiefster {depth} mm"
+  },
+  "nl": {
+    "cam.sim_over_depth": "Te diepe sneden: {count}, diepste {depth} mm"
+  }
+}

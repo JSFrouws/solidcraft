@@ -35,7 +35,9 @@ in, the computed numbers out, and a **notice** on every result (`status`, `info`
   `rails` (two curves, for flow).
 - **Heights**: clearance, retract, feed, top and bottom, each `{from, offset}` with `from` one
   of `stock_top`, `stock_bottom`, `model_top`, `model_bottom`, `origin`, `absolute`, or a number
-  (absolute). A 2D pocket on picked faces ends at the face.
+  (absolute). A 2D pocket on picked faces ends at the face. Face ends at `model_top` unless the
+  call gives a bottom; a Face that ends lower is warned about (`face_below_model_top`), since it
+  cuts into the part across the whole stock.
 - **Linking**: ramp (`plunge`, `helix`, `zigzag`, `profile` with angle and helix diameter),
   lead-in and lead-out arcs, stay-down distance, minimum retract.
 
@@ -153,9 +155,11 @@ stock, with a post up to where the surface should be, and its notice gives `goug
 Generation and simulation use every CPU core and give the same G-code on every machine. The
 GPU can compute the cutter-location maps and sweep the stock as well (`SOLIDCRAFT_CAM_GPU=1`,
 off by default): it is faster on big parts, but it works in f32, so its G-code can differ by
-micrometres from one GPU to another and from the CPU's. An operation or simulation that used it
-says so with the info issue `accelerated` and names the device in its `accelerator` value. Any
-GPU failure falls back to the CPU.
+micrometres from one GPU to another and from the CPU's. The heights f32 cannot settle are
+computed again on the CPU: a cliff between neighbouring cells, and a contact exactly at the rim
+of the tool, which f32 and the CPU may count differently. An operation or simulation that used
+it says so with the info issue `accelerated` and names the device in its `accelerator` value.
+Any GPU failure falls back to the CPU.
 
 ## The Manufacture workspace
 

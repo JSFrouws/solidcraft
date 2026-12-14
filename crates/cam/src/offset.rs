@@ -420,7 +420,10 @@ pub(crate) fn lost_more_than_offset_can(from: &[Poly], to: &[Poly], step: f64, t
 
 /// Whether a point of `from` farther than `step` from its edge (with a margin for the offset's
 /// chords) is missing from `to`: a shrink by `step` keeps every such point. Sampled on a grid
-/// of at most a few thousand points.
+/// of at most about 3,000 points over `from`'s bounds, so the spacing grows with the region (on
+/// a 300 × 300 mm region it is about 5.5 mm): a dropped loop narrower than the spacing can fall
+/// between the samples and go unseen here. The area bound in [`lost_more_than_offset_can`]
+/// still catches such a loss when the area lost is large.
 fn deep_point_lost(from: &[Poly], to: &[Poly], step: f64, tol: f64) -> bool {
     let b = polyline::bounds_of(from);
     let (w, h) = (b.max.x - b.min.x, b.max.y - b.min.y);

@@ -387,6 +387,43 @@ fn over_depth_finds_a_cut_deeper_than_the_stepdown() {
     assert!(crate::simulate::over_depth(&stock, &ops, &[Some(3.0)], 1.1, 0.1).is_empty());
 }
 
+#[test]
+fn the_simulation_report_counts_over_deep_moves_and_names_the_deepest() {
+    // The seeded 3 mm pass of a 1 mm stepdown program: the report counts it, names its
+    // operation and move, and its notice warns with `over_depth`; a clean report says zero.
+    use crate::simulate::{OVER_DEPTH_FACTOR, OVER_DEPTH_MIN_WIDTH, SimulationReport, over_depth};
+    let shape = StockShape::Box { min: Vec3::new(0.0, 0.0, -10.0), max: Vec3::new(40.0, 20.0, 0.0) };
+    let stock = StockMap::new(&shape, 0.2).unwrap();
+    let mut tp = Toolpath::new();
+    tp.rapid(Vec3::new(-5.0, 5.0, 5.0)).unwrap();
+    tp.cut(Vec3::new(-5.0, 5.0, -1.0), 500.0).unwrap();
+    tp.cut(Vec3::new(45.0, 5.0, -1.0), 500.0).unwrap();
+    tp.rapid(Vec3::new(45.0, 5.0, 5.0)).unwrap();
+    tp.rapid(Vec3::new(-5.0, 15.0, 5.0)).unwrap();
+    tp.cut(Vec3::new(-5.0, 15.0, -3.0), 500.0).unwrap();
+    tp.cut(Vec3::new(45.0, 15.0, -3.0), 500.0).unwrap();
+    let ops = [SimOperation { id: 7, name: "rough".into(), tool: flat(6.0), toolpath: std::sync::Arc::new(tp) }];
+    let steps = [Some(1.0)];
+    let found = over_depth(&stock, &ops, &steps, OVER_DEPTH_FACTOR, OVER_DEPTH_MIN_WIDTH);
+    let mut rep = SimulationReport::default();
+    rep.set_over_depth(&found, &ops, &steps, None);
+    assert_eq!(rep.over_depth_moves, 1, "{found:?}");
+    let w = rep.over_depth_worst.clone().unwrap();
+    assert_eq!((w.operation, w.operation_name.as_str(), w.move_index), (7, "rough", 6), "{w:?}");
+    assert!((w.depth_mm - 3.0).abs() < 1e-6 && w.width_mm > 2.0 && w.stepdown_mm == 1.0, "{w:?}");
+    let n = rep.notice().to_json();
+    assert_eq!(n["values"]["over_depth_moves"], 1, "{n}");
+    let issue = n["issues"].as_array().and_then(|i| i.iter().find(|x| x["code"] == "over_depth")).cloned().unwrap();
+    assert_eq!(issue["severity"], "warning", "{issue}");
+    assert_eq!(issue["suggestion"]["move"], 6, "{issue}");
+    // A per-operation report for another operation, and a clean one, count nothing.
+    rep.set_over_depth(&found, &ops, &steps, Some(1));
+    assert_eq!((rep.over_depth_moves, rep.over_depth_worst.is_none()), (0, true));
+    let n = SimulationReport::default().notice().to_json();
+    assert_eq!(n["values"]["over_depth_moves"], 0, "{n}");
+    assert!(n["issues"].as_array().is_none_or(|i| i.iter().all(|x| x["code"] != "over_depth")), "{n}");
+}
+
 /// A bumpy 80 × 60 mm terrain from `seed` (ten bumps and dips up to 15 mm, a 1 mm mesh) and
 /// the tolerance to rough it at, as the fuzzing that found the over-deep cuts made them.
 fn bumpy_terrain(seed: u64) -> (DropMesh, f64) {
@@ -775,6 +812,43 @@ fn pocket_2d_stays_inside_and_reaches_the_bottom() {
 }
 
 #[test]
+fn pocket_with_a_stepover_over_the_radius_leaves_no_islands() {
+    // A 12 mm tool at a 9 mm stepover in a 42 x 26 pocket: the tool centre's area is 30 x 14,
+    // its middle 7 mm in, short of the second ring (9 mm in). The rings alone left a band
+    // 6..8 mm in uncut (the user's Flat Finish islands, 2026-11-22).
+    let tool = flat(12.0);
+    let ctx = ctx_2d(&tool, vec![rect(Vec2::new(0.0, 0.0), Vec2::new(42.0, 26.0))], heights(0.0, -1.0));
+    let o = op(OpKind::Pocket2d { stepover: 9.0, stepdown: 1.0, direction: Default::default(), inside_out: true, finishing_stepover: 0.0 });
+    let (tp, _) = generate(&o, &ctx).unwrap();
+    let cuts: Vec<(Vec2, Vec2)> = tp
+        .moves
+        .windows(2)
+        .filter(|w| w[1].kind == MoveKind::Cut)
+        .map(|w| (Vec2::new(w[0].to.x, w[0].to.y), Vec2::new(w[1].to.x, w[1].to.y)))
+        .collect();
+    // Every point of the pocket floor is under the tool somewhere (within its radius of a cut).
+    let mut missed = Vec::new();
+    for j in 0..=26 {
+        for i in 0..=42 {
+            let q = Vec2::new(f64::from(i), f64::from(j));
+            let near = cuts.iter().any(|(a, b)| polyline::point_segment(q, *a, *b).0 <= 6.0 + 1e-6);
+            if !near {
+                missed.push(q);
+            }
+        }
+    }
+    // The pocket's corners are rounded by the tool: only points within the corner fillets
+    // (farther than the radius from both walls' tool paths) may be missed.
+    missed.retain(|q| {
+        let cx = if q.x < 21.0 { 6.0 } else { 36.0 };
+        let cy = if q.y < 13.0 { 6.0 } else { 20.0 };
+        let in_corner = (q.x < 6.0 || q.x > 36.0) && (q.y < 6.0 || q.y > 20.0);
+        !(in_corner && q.dist(Vec2::new(cx, cy)) > 6.0 - 1e-6)
+    });
+    assert!(missed.is_empty(), "uncut: {missed:?}");
+}
+
+#[test]
 fn pocket_too_small_for_tool_reports_an_issue() {
     let tool = flat(12.0);
     let ctx = ctx_2d(&tool, vec![rect(Vec2::new(0.0, 0.0), Vec2::new(10.0, 10.0))], heights(0.0, -2.0));
@@ -872,6 +946,109 @@ fn ctx_3d<'a>(tool: &'a Tool, mesh: &'a DropMesh, h: ResolvedHeights) -> Context
     }
 }
 
+/// A finely faceted height field `z = f(x, y)` over a rectangle, `n` facets along each side.
+fn height_mesh(lo: Vec2, hi: Vec2, nx: usize, ny: usize, f: impl Fn(f64, f64) -> f64) -> Mesh {
+    let mut pos = Vec::new();
+    let mut tris = Vec::new();
+    for j in 0..=ny {
+        for i in 0..=nx {
+            let (x, y) = (lo.x + (hi.x - lo.x) * i as f64 / nx as f64, lo.y + (hi.y - lo.y) * j as f64 / ny as f64);
+            pos.push(Vec3::new(x, y, f(x, y)));
+        }
+    }
+    let idx = |i: usize, j: usize| (j * (nx + 1) + i) as u32;
+    for j in 0..ny {
+        for i in 0..nx {
+            tris.push([idx(i, j), idx(i + 1, j), idx(i + 1, j + 1)]);
+            tris.push([idx(i, j), idx(i + 1, j + 1), idx(i, j + 1)]);
+        }
+    }
+    Mesh { positions: pos, normals: Vec::new(), triangles: tris, ..Default::default() }
+}
+
+/// A saddle `z = k x y` over a square, finely faceted: its slope grows with the distance from
+/// the middle and its level lines cross the circles of equal slope.
+fn saddle_mesh(half: f64, k: f64, n: usize) -> Mesh {
+    height_mesh(Vec2::new(-half, -half), Vec2::new(half, half), n, n, |x, y| k * x * y)
+}
+
+/// The runs of cutting moves of a toolpath, each with the point it starts from.
+fn cutting_runs(tp: &Toolpath) -> Vec<Vec<Vec3>> {
+    let mut runs: Vec<Vec<Vec3>> = Vec::new();
+    let mut cur: Vec<Vec3> = Vec::new();
+    let mut at: Option<Vec3> = None;
+    for m in &tp.moves {
+        if m.kind == MoveKind::Cut {
+            if cur.is_empty()
+                && let Some(a) = at
+            {
+                cur.push(a);
+            }
+            cur.push(m.to);
+        } else if cur.len() >= 2 {
+            runs.push(std::mem::take(&mut cur));
+        } else {
+            cur.clear();
+        }
+        at = Some(m.to);
+    }
+    if cur.len() >= 2 {
+        runs.push(cur);
+    }
+    runs
+}
+
+#[test]
+fn steep_and_shallow_passes_end_on_the_same_slope_line() {
+    // On a saddle the 40 degree line is (nearly) a circle that both the raster rows and the
+    // level lines cross. Every pass that stops there stops where the slope is 40 degrees: on
+    // one shared line, not each at its last sample (up to a sample spacing, over a degree of
+    // slope here, off it: the two sets of ends then left a ridge between them).
+    let mesh = DropMesh::new(&saddle_mesh(25.0, 0.05, 100));
+    let tool = ball(10.0);
+    let mut ctx = ctx_3d(&tool, &mesh, heights(32.0, -32.0));
+    ctx.tolerance = 0.05;
+    let o = op(OpKind::SteepShallow {
+        threshold_deg: 40.0,
+        steep_stepdown: 1.0,
+        shallow_stepover: 1.0,
+        angle_deg: 0.0,
+        steep_first: true,
+        steep_direction: crate::ops::Direction::Climb,
+    });
+    let (tp, _) = generate(&o, &ctx).unwrap();
+    let cl = |p: Vec2| ctx.drop(&tool, p, -100.0).map_or(-100.0, |c| c.z);
+    let slope = |p: Vec2| {
+        let h = 0.25;
+        let zx = (cl(p + Vec2::new(h, 0.0)) - cl(p - Vec2::new(h, 0.0))) / (2.0 * h);
+        let zy = (cl(p + Vec2::new(0.0, h)) - cl(p - Vec2::new(0.0, h))) / (2.0 * h);
+        zx.hypot(zy).atan().to_degrees()
+    };
+    let (mut steep_ends, mut shallow_ends, mut worst) = (0, 0, 0.0f64);
+    for run in cutting_runs(&tp) {
+        let level = run.iter().all(|p| (p.z - run[0].z).abs() < 1e-9);
+        for end in [run[0], run[run.len() - 1]] {
+            let e = Vec2::new(end.x, end.y);
+            // Ends inside the saddle, away from its rim, and near the limit: the seam.
+            if e.len() > 19.0 {
+                continue;
+            }
+            let s = slope(e);
+            if (s - 40.0).abs() > 4.0 {
+                continue;
+            }
+            if level {
+                steep_ends += 1;
+            } else {
+                shallow_ends += 1;
+            }
+            worst = worst.max((s - 40.0).abs());
+        }
+    }
+    assert!(steep_ends > 10 && shallow_ends > 10, "{steep_ends} steep, {shallow_ends} shallow ends at the seam");
+    assert!(worst < 0.5, "a pass ends {worst:.2} degrees off the 40 degree line");
+}
+
 #[test]
 fn parallel_finishing_follows_a_sphere() {
     let mesh = DropMesh::new(&sphere_mesh(Vec3::new(0.0, 0.0, 0.0), 10.0, 64));
@@ -894,10 +1071,9 @@ fn parallel_finishing_follows_a_sphere() {
     assert!(notice.values["passes"].as_u64().unwrap() >= 5);
 }
 
-#[test]
-fn parallel_finishing_climbs_a_step_without_cutting_into_it() {
-    // A tall block on a plate: the ball climbs 10 mm round the block's edge within one
-    // sample spacing, and a straight move between samples cut across that turn into the block.
+/// A 10 mm wide, 10 mm tall block right across a 40 x 20 x 2 mm plate: its boxes and its mesh.
+/// The block's walls stand at x = 15 and x = 25.
+fn block_on_a_plate() -> ([(Vec3, Vec3); 2], Mesh) {
     let boxes = [(Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 20.0, 2.0)), (Vec3::new(15.0, 0.0, 2.0), Vec3::new(25.0, 20.0, 12.0))];
     let mut part = Mesh::default();
     for (lo, hi) in boxes {
@@ -907,6 +1083,131 @@ fn parallel_finishing_climbs_a_step_without_cutting_into_it() {
         part.normals.extend(b.normals);
         part.triangles.extend(b.triangles.iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
     }
+    (boxes, part)
+}
+
+#[test]
+fn steep_shallow_runs_waterlines_down_vertical_walls() {
+    // A vertical wall is a cliff in the CL map, a drop within a cell or two, not a slope:
+    // smoothed together with the flats on either side it read as a gentle slope, waterline
+    // dropped it, and raster rows along the wall left it standing. Waterlines must run down
+    // both walls of the block, and finish them, whichever way the raster rows run.
+    let (_, part) = block_on_a_plate();
+    let mesh = DropMesh::new(&part);
+    let tools = [ball(6.0), Tool::new(3, "bull", ToolKind::BullNose { corner_radius: 1.0 }, 8.0), flat(6.0)];
+    for tool in &tools {
+        let (r, rc) = (tool.radius(), tool.corner_radius());
+        for angle in [0.0, 90.0] {
+            let mut ctx = ctx_3d(tool, &mesh, heights(14.0, 0.0));
+            ctx.tolerance = 0.02;
+            let o = op(OpKind::SteepShallow {
+                threshold_deg: 40.0,
+                steep_stepdown: 0.5,
+                shallow_stepover: 0.5,
+                angle_deg: angle,
+                steep_first: true,
+                steep_direction: crate::ops::Direction::Climb,
+            });
+            let (tp, _) = generate(&o, &ctx).unwrap();
+            let what = format!("{} at {angle} degrees", tool.name);
+            // Levels whose waterlines run along each wall, the tool against it: at each level the
+            // level moves beside the wall (in one run or several, gaps under 0.5 mm, which the
+            // tool's width covers) span its length.
+            let runs = cutting_runs(&tp);
+            for wall_x in [15.0 - r, 25.0 + r] {
+                let mut spans: Vec<(f64, f64, f64)> = Vec::new();
+                for run in &runs {
+                    for w in run.windows(2) {
+                        let (a, b) = (w[0], w[1]);
+                        if (a.z - b.z).abs() < 1e-9 && (a.x - wall_x).abs() < 0.05 && (b.x - wall_x).abs() < 0.05 {
+                            spans.push((a.z, a.y.min(b.y), a.y.max(b.y)));
+                        }
+                    }
+                }
+                spans.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+                let mut levels = 0;
+                let mut k = 0;
+                while k < spans.len() {
+                    let z = spans[k].0;
+                    let mut reach = f64::NEG_INFINITY;
+                    let mut covered = true;
+                    while k < spans.len() && (spans[k].0 - z).abs() < 1e-6 {
+                        let (_, lo, hi) = spans[k];
+                        if lo > 3.0 && lo > reach + 0.5 && reach < 17.0 {
+                            covered = false;
+                        }
+                        reach = reach.max(hi);
+                        k += 1;
+                    }
+                    if covered && reach > 17.0 && z > 2.2 && z < 9.0 {
+                        levels += 1;
+                    }
+                }
+                assert!(levels >= 12, "{what}: waterlines at {levels} levels down the wall at x = {wall_x}");
+            }
+            // Material left on the walls: at points on each wall, the horizontal gap to the
+            // nearest tool position along the cutting moves (tool positions every 0.05 mm,
+            // bucketed by y; those within a radius along the wall are searched).
+            let mut by_y: std::collections::HashMap<i64, Vec<Vec3>> = std::collections::HashMap::new();
+            let mut from: Option<Vec3> = None;
+            for m in &tp.moves {
+                if let (MoveKind::Cut, Some(a)) = (m.kind, from) {
+                    let n = ((m.to - a).len() / 0.05).ceil().max(1.0) as usize;
+                    for k in 0..=n {
+                        let p = a.lerp(m.to, k as f64 / n as f64);
+                        by_y.entry((p.y / 0.1).round() as i64).or_default().push(p);
+                    }
+                }
+                from = Some(m.to);
+            }
+            let mut worst = (0.0f64, Vec3::new(0.0, 0.0, 0.0));
+            for wall in [15.0, 25.0] {
+                for yi in 0..=28 {
+                    let y = 3.0 + yi as f64 * 0.5;
+                    // From above the plate's fillet (the tool's corner can't reach into it) to
+                    // just below the block's top.
+                    let mut z = 2.0 + rc + 0.5;
+                    while z <= 11.5 + 1e-9 {
+                        let b = (y / 0.1).round() as i64;
+                        let reach = (r / 0.1).ceil() as i64 + 1;
+                        let gap = (b - reach..=b + reach)
+                            .filter_map(|k| by_y.get(&k))
+                            .flatten()
+                            .filter(|c| z >= c.z)
+                            .map(|c| Vec2::new(c.x - wall, c.y - y).len() - tool.radius_at(z - c.z).min(r))
+                            .fold(f64::INFINITY, f64::min);
+                        if gap > worst.0 {
+                            worst = (gap, Vec3::new(wall, y, z));
+                        }
+                        z += 0.5;
+                    }
+                }
+            }
+            assert!(worst.0 < 0.05, "{what}: {:.3} mm left on the wall at {:?}", worst.0, worst.1);
+        }
+    }
+}
+
+#[test]
+fn a_loop_that_leaves_the_range_at_its_start_is_not_closed() {
+    // A square loop (its first point repeated at the end) that leaves the range only at that
+    // first point: one piece, as long as the loop (two points lost, two crossings gained), but
+    // open, so the pass does not cut across the gap.
+    let pts: Vec<Vec3> = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)].iter().map(|&(x, y)| Vec3::new(x, y, 1.0)).collect();
+    let margin = |p: Vec2| p.len() - 1.0;
+    let (pieces, whole) = crate::ops::three_d::split_where(&pts, |_| true, margin);
+    assert_eq!(pieces.len(), 1);
+    assert_eq!(pieces[0].len(), pts.len());
+    assert!(!whole);
+    let (pieces, whole) = crate::ops::three_d::split_where(&pts, |_| true, |_| 1.0);
+    assert!(whole && pieces.len() == 1 && pieces[0].len() == pts.len());
+}
+
+#[test]
+fn parallel_finishing_climbs_a_step_without_cutting_into_it() {
+    // A tall block on a plate: the ball climbs 10 mm round the block's edge within one
+    // sample spacing, and a straight move between samples cut across that turn into the block.
+    let (boxes, part) = block_on_a_plate();
     let mesh = DropMesh::new(&part);
     let tool = ball(6.0);
     let mut ctx = ctx_3d(&tool, &mesh, heights(14.0, 0.0));
@@ -988,6 +1289,74 @@ fn zigzag_waterlines_finish_one_wall_before_the_next() {
     let model = model_map(&mesh, &stock.map, -1.0);
     let rep = simulate(&mut stock, &tool, &zigzag, None, Some(&model), Some(&mesh), None, 0.05).unwrap();
     assert_eq!(rep.gouge_cells, 0, "{rep:?}");
+}
+
+/// Four bosses of different heights on a plate: three boxes and a half sphere, `gap` apart.
+fn bosses_mesh(gap: f64) -> Mesh {
+    let w = 20.0;
+    let (a, b) = (5.0, 5.0 + w + gap);
+    let size = b + w + 5.0;
+    let mut all = box_mesh(Vec3::new(0.0, 0.0, 0.0), Vec3::new(size, size, 5.0));
+    let parts = [
+        box_mesh(Vec3::new(a, a, 5.0), Vec3::new(a + w, a + w, 15.0)),
+        box_mesh(Vec3::new(b, a, 5.0), Vec3::new(b + w, a + w, 25.0)),
+        box_mesh(Vec3::new(a, b, 5.0), Vec3::new(a + w, b + w, 20.0)),
+        sphere_mesh(Vec3::new(b + w / 2.0, b + w / 2.0, 5.0), w / 2.0, 24),
+    ];
+    for m in parts {
+        let base = all.positions.len() as u32;
+        all.positions.extend(m.positions);
+        all.triangles.extend(m.triangles.iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
+    }
+    all.normals.clear();
+    all
+}
+
+/// Retracts (rapid or retract moves that go up) and the total length of those moves.
+fn rapid_stats(tp: &Toolpath) -> (usize, f64) {
+    let mut at: Option<Vec3> = None;
+    let (mut ups, mut len) = (0, 0.0);
+    for m in &tp.moves {
+        if matches!(m.kind, MoveKind::Rapid | MoveKind::Retract)
+            && let Some(a) = at
+        {
+            len += m.to.dist(a);
+            if m.to.z > a.z + 1e-9 {
+                ups += 1;
+            }
+        }
+        at = Some(m.to);
+    }
+    (ups, len)
+}
+
+#[test]
+fn zigzag_steep_waterlines_never_cost_more_air_than_climb() {
+    // A slope limit cuts each level of a flat end mill's waterlines into short pieces. Chained
+    // one by one, zigzag wandered across the bosses' corners and took longer than climb.
+    let mesh = DropMesh::new(&bosses_mesh(6.0));
+    for tool in [flat(6.0), ball(6.0)] {
+        let ctx = ctx_3d(&tool, &mesh, heights(25.0, 0.0));
+        let run = |steep_direction| {
+            let o = op(OpKind::SteepShallow {
+                threshold_deg: 0.0,
+                steep_stepdown: 0.5,
+                shallow_stepover: 0.0,
+                angle_deg: 0.0,
+                steep_first: true,
+                steep_direction,
+            });
+            let (tp, notice) = generate(&o, &ctx).unwrap();
+            let (retracts, rapid) = rapid_stats(&tp);
+            (retracts, rapid, notice.values["time_s"].as_f64().unwrap_or(f64::NAN))
+        };
+        let climb = run(crate::ops::Direction::Climb);
+        let both = run(crate::ops::Direction::Both);
+        let name = tool.name.clone();
+        assert!(both.0 <= climb.0, "{name}: {} retracts with both, {} with climb", both.0, climb.0);
+        assert!(both.1 <= climb.1, "{name}: {:.0} mm of rapids with both, {:.0} with climb", both.1, climb.1);
+        assert!(both.2 <= climb.2, "{name}: {:.0} s with both, {:.0} s with climb", both.2, climb.2);
+    }
 }
 
 #[test]
@@ -2112,4 +2481,25 @@ fn roughing_keeps_the_tool_off_the_part_at_its_open_edge() {
         }
         assert!(worst.0 <= 0.1, "terrain {seed}, {name}: the tool cuts {:.2} mm into the part at {:?}", worst.0, worst.1);
     }
+}
+
+/// The cells of an accelerator's map the CPU drops again: those the accelerator marked unsure,
+/// and both sides of a step of more than four cells between neighbours; nothing else.
+#[test]
+fn accelerated_maps_recheck_marked_cells_and_cliffs() {
+    let bounds = solidcraft_geom::Aabb2 { min: Vec2::new(0.0, 0.0), max: Vec2::new(0.35, 0.35) };
+    let mut map = HeightMap::new(bounds, 0.1, 0.0).unwrap();
+    assert_eq!((map.nx, map.ny), (5, 5));
+    // A step of 0.41 (over four cells) at (1, 1), one of 0.39 at (3, 3); (4, 0) marked.
+    map.z[6] = 0.41;
+    map.z[18] = 0.39;
+    let mut unsure = vec![false; 25];
+    unsure[4] = true;
+    let redo = crate::accel::recheck(&map, &unsure);
+    let mut want = vec![false; 25];
+    for k in [6, 1, 5, 7, 11, 4] {
+        want[k] = true;
+    }
+    assert_eq!(redo, want);
+    assert_eq!(crate::accel::recheck(&map, &[]), want.iter().enumerate().map(|(k, w)| *w && k != 4).collect::<Vec<_>>());
 }

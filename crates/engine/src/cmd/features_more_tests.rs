@@ -3046,3 +3046,18 @@ fn move_origin_and_matrix_apply_to_each_repeated_placement() {
         assert_eq!(s.undo.len(), undo + 1);
     }
 }
+
+#[test]
+fn cylinder_emboss_takes_overlapping_shapes_as_one() {
+    // Two overlapping rectangles split into three touching pieces, which
+    // were refused as "profile boundaries intersect or touch".
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius":"10 mm","height":"20 mm","body_name":"Sleeve"}));
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,10,0],"x_dir":[-1,0,0],"y_dir":[0,0,1]},"name":"Rings"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-3,6],"p1":[1,10]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-1,8],"p1":[3,12]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = exact_cylinder_volume(&s);
+    run(&mut s, "solid.emboss", json!({"sketch":"Rings","face":[0,10,9],"depth":1,"targets":["Sleeve"]}));
+    assert!(exact_cylinder_volume(&s) > before + 20.0, "{}", exact_cylinder_volume(&s) - before);
+}

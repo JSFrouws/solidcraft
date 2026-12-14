@@ -11,12 +11,16 @@
 //!
 //! The shader works in f32. Triangles are stored per XY bin relative to the bin's reference grid
 //! node and heights relative to the mesh's middle, so the offsets it works with stay small: the
-//! heights agree with the CPU's f64 drop cutter to about a micrometre.
+//! heights agree with the CPU's f64 drop cutter to about a micrometre. Where a contact lies at
+//! the rim of the tool, whether it counts turns on the last bits and f32 may decide it unlike the
+//! CPU; the shader marks those cells ([`ClMap::unsure`]) and the CAM crate drops them again on
+//! the CPU.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use solidcraft_cam::accel::ClMap;
 use solidcraft_cam::dropcutter::DropMesh;
 use solidcraft_cam::heightmap::HeightMap;
 use solidcraft_cam::tool::Tool;
@@ -230,7 +234,7 @@ fn open_in(shared: &'static Device) -> Result<Gpu, String> {
 }
 
 impl solidcraft_cam::accel::ClMapAccelerator for GpuClMap {
-    fn cl_map(&self, mesh: &DropMesh, tool: &Tool, grid: &HeightMap, floor: f64) -> Option<Vec<f64>> {
+    fn cl_map(&self, mesh: &DropMesh, tool: &Tool, grid: &HeightMap, floor: f64) -> Option<ClMap> {
         if !tool.is_end_mill() || mesh.is_empty() || grid.nx == 0 || grid.ny == 0 {
             return None;
         }
@@ -250,7 +254,7 @@ impl solidcraft_cam::accel::ClMapAccelerator for GpuClMap {
     }
 }
 
-fn run(gpu: &Gpu, mesh: &DropMesh, tool: &Tool, grid: &HeightMap, floor: f64) -> Result<Vec<f64>, String> {
+fn run(gpu: &Gpu, mesh: &DropMesh, tool: &Tool, grid: &HeightMap, floor: f64) -> Result<ClMap, String> {
     let (nx, ny, cell, origin) = (grid.nx, grid.ny, grid.cell, grid.origin);
     let r = tool.radius();
     let (rc, flat) = (tool.corner_radius(), tool.flat_radius());
@@ -341,7 +345,8 @@ fn run(gpu: &Gpu, mesh: &DropMesh, tool: &Tool, grid: &HeightMap, floor: f64) ->
         usage: wgpu::BufferUsages::STORAGE,
     });
     let rows_per = (CHUNK_CELLS / nx).clamp(1, ny);
-    let out_size = (nx * rows_per * 4) as u64;
+    // Two words per cell: the height and the unsure mark.
+    let out_size = (nx * rows_per * 8) as u64;
     let out = d.create_buffer(&wgpu::BufferDescriptor {
         label: Some("cam cl out"),
         size: out_size,
@@ -356,6 +361,7 @@ fn run(gpu: &Gpu, mesh: &DropMesh, tool: &Tool, grid: &HeightMap, floor: f64) ->
     });
     let floor_rel = (floor - z_ref) as f32;
     let mut result = vec![floor; nx * ny];
+    let mut unsure = vec![false; nx * ny];
     let mut row0 = 0usize;
     while row0 < ny {
         let rows = rows_per.min(ny - row0);
@@ -399,23 +405,127 @@ fn run(gpu: &Gpu, mesh: &DropMesh, tool: &Tool, grid: &HeightMap, floor: f64) ->
             pass.set_bind_group(0, &bind, &[]);
             pass.dispatch_workgroups((nx as u32).div_ceil(16), (rows as u32).div_ceil(16), 1);
         }
-        let bytes = (nx * rows * 4) as u64;
+        let bytes = (nx * rows * 8) as u64;
         enc.copy_buffer_to_buffer(&out, 0, &read, 0, bytes);
         let submission = gpu.shared.queue.submit([enc.finish()]);
         let data = gpu.shared.read(&read, bytes, submission)?;
-        for (k, b) in data.as_chunks::<4>().0.iter().enumerate() {
-            if let Some(slot) = result.get_mut(row0 * nx + k) {
-                let v = f64::from(f32::from_le_bytes(*b));
+        for (k, b) in data.as_chunks::<8>().0.iter().enumerate() {
+            let (z, mark) = b.split_at(4);
+            let (Ok(z), Ok(mark)) = (<[u8; 4]>::try_from(z), <[u8; 4]>::try_from(mark)) else { continue };
+            if let (Some(slot), Some(flag)) = (result.get_mut(row0 * nx + k), unsure.get_mut(row0 * nx + k)) {
+                let v = f64::from(f32::from_le_bytes(z));
                 *slot = if v > f64::from(floor_rel) { v + z_ref } else { floor };
+                *flag = f32::from_le_bytes(mark) != 0.0;
             }
         }
         row0 += rows;
     }
-    Ok(result)
+    Ok(ClMap { z: result, unsure })
 }
 
 #[cfg(test)]
 mod tests {
+    use solidcore_record::{Vec2, Vec3};
+    use solidcraft_cam::accel::ClMapAccelerator;
+    use solidcraft_cam::dropcutter::DropMesh;
+    use solidcraft_cam::frame::Frame;
+    use solidcraft_cam::heightmap::HeightMap;
+    use solidcraft_cam::tool::{Tool, ToolKind};
+    use solidcraft_geom::{Aabb2, Mesh};
+
+    /// A closed box from `min` to `max`.
+    fn box_mesh(min: Vec3, max: Vec3) -> Mesh {
+        let v = vec![
+            Vec3::new(min.x, min.y, min.z),
+            Vec3::new(max.x, min.y, min.z),
+            Vec3::new(max.x, max.y, min.z),
+            Vec3::new(min.x, max.y, min.z),
+            Vec3::new(min.x, min.y, max.z),
+            Vec3::new(max.x, min.y, max.z),
+            Vec3::new(max.x, max.y, max.z),
+            Vec3::new(min.x, max.y, max.z),
+        ];
+        let triangles =
+            vec![[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
+        Mesh { positions: v, triangles, ..Default::default() }
+    }
+
+    /// A UV sphere of `n` x `n` quads.
+    fn sphere_mesh(c: Vec3, r: f64, n: usize) -> Mesh {
+        let mut positions = Vec::new();
+        for i in 0..=n {
+            let phi = std::f64::consts::PI * i as f64 / n as f64;
+            for j in 0..n {
+                let th = std::f64::consts::TAU * j as f64 / n as f64;
+                positions.push(c + Vec3::new(phi.sin() * th.cos(), phi.sin() * th.sin(), phi.cos()) * r);
+            }
+        }
+        let idx = |i: usize, j: usize| (i * n + (j % n)) as u32;
+        let mut triangles = Vec::new();
+        for i in 0..n {
+            for j in 0..n {
+                triangles.push([idx(i, j), idx(i + 1, j), idx(i + 1, j + 1)]);
+                triangles.push([idx(i, j), idx(i + 1, j + 1), idx(i, j + 1)]);
+            }
+        }
+        Mesh { positions, triangles, ..Default::default() }
+    }
+
+    /// The GPU map, after the CAM crate's CPU recheck ([`solidcraft_cam::accel::recheck`]),
+    /// against the CPU drop cutter, far from the origin. A sphere on a box moved to
+    /// (500, 400, 300) and an 8 mm flat end mill: at (508.0, 398.9) the tool's rim lies exactly
+    /// on the box's top edge (x = 504), a tie the f32 shader cannot settle the CPU's way, and the
+    /// step to the next cell is under the cliff rule's four cells. Skipped without a GPU.
+    #[test]
+    fn gpu_cl_map_matches_the_cpu_at_rim_ties() {
+        let o = Vec3::new(500.0, 400.0, 300.0);
+        let mut m = sphere_mesh(o + Vec3::new(10.0, 10.0, 0.0), 9.0, 80);
+        let bx = box_mesh(o + Vec3::new(-8.0, -8.0, 0.0), o + Vec3::new(4.0, 6.0, 5.5));
+        let off = m.positions.len() as u32;
+        m.positions.extend(bx.positions);
+        m.triangles.extend(bx.triangles.iter().map(|t| [t[0] + off, t[1] + off, t[2] + off]));
+        let mesh = DropMesh::new(&m);
+        let acc = super::GpuClMap { gpu: std::sync::OnceLock::new(), busy: std::sync::Mutex::new(()) };
+        let floor = 290.0;
+        let tools = [
+            Tool::new(1, "flat", ToolKind::FlatEnd, 8.0),
+            Tool::new(2, "flat 20", ToolKind::FlatEnd, 20.0),
+            Tool::new(3, "ball", ToolKind::BallEnd, 6.0),
+            Tool::new(4, "bull", ToolKind::BullNose { corner_radius: 1.0 }, 8.0),
+        ];
+        for tool in &tools {
+            // A 0.1 mm grid with a node at (508.0, 398.9), and the box's edges and the sphere in reach.
+            let bounds = Aabb2 { min: Vec2::new(487.0, 383.9), max: Vec2::new(523.0, 423.9) };
+            let Ok(mut map) = HeightMap::new(bounds, 0.1, floor) else { panic!("grid") };
+            let Some(gpu) = acc.cl_map(&mesh, tool, &map, floor) else {
+                eprintln!("no GPU: skipped");
+                return;
+            };
+            assert_eq!(gpu.z.len(), map.z.len());
+            map.z = gpu.z.iter().map(|z| z.max(floor)).collect();
+            let redo = solidcraft_cam::accel::recheck(&map, &gpu.unsure);
+            let count = |v: &[bool]| v.iter().filter(|x| **x).count();
+            eprintln!("{}: {} cells, {} marked at the rim, {} computed again", tool.name, map.z.len(), count(&gpu.unsure), count(&redo));
+            let Ok(cpu_map) = HeightMap::from_fn(bounds, 0.1, |p| mesh.drop(tool, &Frame::IDENTITY, p, floor).map_or(floor, |c| c.z).max(floor))
+            else {
+                panic!("grid")
+            };
+            let mut worst = (0.0f64, Vec2::new(0.0, 0.0), 0.0, 0.0);
+            for j in 0..map.ny {
+                for i in 0..map.nx {
+                    let (p, k) = (map.point(i, j), j * map.nx + i);
+                    let cpu = cpu_map.z[k];
+                    let got = if redo[k] { cpu } else { map.z[k] };
+                    if (got - cpu).abs() > worst.0 {
+                        worst = ((got - cpu).abs(), p, got, cpu);
+                    }
+                }
+            }
+            let (d, p, g, c) = worst;
+            assert!(d <= 1e-5, "{}: the GPU gives {g:.6} and the CPU {c:.6} at ({:.3}, {:.3})", tool.name, p.x, p.y);
+        }
+    }
+
     /// A validation error on the CAM device comes back from `scoped` as an error (the GPU path
     /// then declines and the CPU does the work) instead of reaching wgpu's uncaptured-error
     /// handler, which panics; the device stays usable. Skipped on a machine without a GPU.

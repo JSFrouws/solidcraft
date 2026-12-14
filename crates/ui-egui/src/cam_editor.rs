@@ -1611,7 +1611,7 @@ fn tagged_default(tag: &str, choice: &str) -> Value {
         ("source", "rails") => json!({"first": [], "second": []}),
         ("mode", "relative_box") => json!({"x_neg": 1.0, "x_pos": 1.0, "y_neg": 1.0, "y_pos": 1.0, "z_neg": 0.0, "z_pos": 1.0}),
         ("mode", "fixed_box") => json!({"min": [0.0, 0.0, 0.0], "max": [100.0, 100.0, 20.0]}),
-        ("mode", "relative_cylinder") => json!({"axis": "x", "radial": 1.0, "start": 0.0, "end": 0.0}),
+        ("mode", "relative_cylinder") => json!({"axis": "x", "radial": 1.0, "start": 1.0, "end": 1.0}),
         ("mode", "fixed_cylinder") => json!({"axis": "x", "radius": 10.0, "start": 0.0, "end": 50.0}),
         ("mode", "from_setup") => json!({"setup": 0}),
         ("kind", "automatic") => json!({"slots": 6}),

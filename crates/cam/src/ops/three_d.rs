@@ -65,9 +65,18 @@ struct Surface {
     boundary: Vec<Poly>,
     map: HeightMap,
     floor: f64,
+    /// The slope of the CL surface per grid cell, smoothed over `slope_sigma` (built on first
+    /// use): one field that every slope-limited pass reads, so passes that split where the
+    /// slope crosses a limit all split on the same line.
+    slope: std::sync::OnceLock<HeightMap>,
+    slope_sigma: f64,
 }
 
 const BLOCKED: f64 = f64::INFINITY;
+
+/// A step in the CL map steeper than this rise per run between neighbouring cells (about 72
+/// degrees) is a cliff, a wall the tool runs down, and is kept out of the slope smoothing.
+const CLIFF_RISE: f64 = 3.0;
 
 impl Surface {
     fn build(ctx: &Context, tool: &crate::tool::Tool) -> Result<Surface> {
@@ -82,15 +91,145 @@ impl Surface {
             let border = i == 0 || j == 0 || i + 1 == nx || j + 1 == ny;
             if border || !polyline::set_contains(&boundary, p) { BLOCKED } else { z }
         });
-        Ok(Surface { boundary, map, floor })
+        // The slope is smoothed over a fifth of the tool radius: grid noise of a few tenths of a
+        // degree otherwise moves a slope limit's line by millimetres where the slope changes
+        // slowly, and passes on either side of the limit stop on different lines.
+        let slope_sigma = (ctx.tool.radius() * 0.2).max(map.cell * 2.0);
+        Ok(Surface { boundary, map, floor, slope: std::sync::OnceLock::new(), slope_sigma })
     }
 
-    /// Slope of the CL surface at `p`, degrees from horizontal.
+    /// Slope of the CL surface at `p`, degrees from horizontal: the smoothed slope field,
+    /// interpolated between cells.
     fn slope_deg(&self, p: Vec2) -> f64 {
-        let h = self.map.cell;
-        let zx = (self.finite_or_floor(p + Vec2::new(h, 0.0)) - self.finite_or_floor(p - Vec2::new(h, 0.0))) / (2.0 * h);
-        let zy = (self.finite_or_floor(p + Vec2::new(0.0, h)) - self.finite_or_floor(p - Vec2::new(0.0, h))) / (2.0 * h);
-        (zx * zx + zy * zy).sqrt().atan().to_degrees()
+        self.slope.get_or_init(|| self.slope_field()).sample(p)
+    }
+
+    /// The raw slope per cell (central differences; a blocked neighbour reads as the floor),
+    /// smoothed with a Gaussian of `slope_sigma` over the cells inside the boundary. Blocked
+    /// cells take the smoothed value of the cells around them, so interpolation near the
+    /// boundary stays finite.
+    ///
+    /// Cliffs are not smoothed: a cell that differs from one of its eight neighbours by more
+    /// than [`CLIFF_RISE`] times their distance (where the tool runs down a wall, the CL map
+    /// drops within a cell or two) keeps the slope of its steepest such step, and is left out
+    /// of the blur. Blurred with the flats on either side, a wall one or two cells wide would
+    /// read as a gentle slope, and a slope limit would drop the waterlines down it.
+    fn slope_field(&self) -> HeightMap {
+        let m = &self.map;
+        let (nx, ny, h) = (m.nx, m.ny, m.cell);
+        let at = |i: usize, j: usize| m.get(i, j).filter(|z| z.is_finite()).unwrap_or(self.floor);
+        let mut raw = vec![f64::NAN; m.z.len()];
+        for j in 0..ny {
+            for i in 0..nx {
+                if !m.get(i, j).is_some_and(f64::is_finite) {
+                    continue;
+                }
+                let (il, ir) = (i.saturating_sub(1), (i + 1).min(nx - 1));
+                let (jd, ju) = (j.saturating_sub(1), (j + 1).min(ny - 1));
+                let zx = if ir > il { (at(ir, j) - at(il, j)) / ((ir - il) as f64 * h) } else { 0.0 };
+                let zy = if ju > jd { (at(i, ju) - at(i, jd)) / ((ju - jd) as f64 * h) } else { 0.0 };
+                raw[j * nx + i] = (zx * zx + zy * zy).sqrt().atan().to_degrees();
+            }
+        }
+        let mut cliff = vec![f64::NAN; m.z.len()];
+        for j in 0..ny {
+            for i in 0..nx {
+                let Some(z0) = m.get(i, j).filter(|z| z.is_finite()) else { continue };
+                let mut steepest = 0.0f64;
+                for (di, dj) in [(-1i64, -1i64), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                    let (ii, jj) = (i as i64 + di, j as i64 + dj);
+                    if ii < 0 || jj < 0 {
+                        continue;
+                    }
+                    let Some(z1) = m.get(ii as usize, jj as usize).filter(|z| z.is_finite()) else { continue };
+                    let run = h * ((di * di + dj * dj) as f64).sqrt();
+                    let rise = (z1 - z0).abs() / run;
+                    if rise > CLIFF_RISE {
+                        steepest = steepest.max(rise);
+                    }
+                }
+                if steepest > 0.0 {
+                    cliff[j * nx + i] = steepest.atan().to_degrees();
+                    raw[j * nx + i] = f64::NAN;
+                }
+            }
+        }
+        // The steepest cliff cell among a cell's eight neighbours (0 with none).
+        let beside_cliff = |i: usize, j: usize| {
+            (j.saturating_sub(1)..=(j + 1).min(ny - 1))
+                .flat_map(|b| (i.saturating_sub(1)..=(i + 1).min(nx - 1)).map(move |a| (a, b)))
+                .map(|(a, b)| cliff[b * nx + a])
+                .filter(|c| c.is_finite())
+                .fold(0.0f64, f64::max)
+        };
+        let sigma = (self.slope_sigma / h).max(0.5);
+        let reach = ((sigma * 3.0).ceil() as usize).clamp(1, 40);
+        let weights: Vec<f64> = (0..=reach).map(|k| (-((k * k) as f64) / (2.0 * sigma * sigma)).exp()).collect();
+        // Separable normalised convolution: value and weight blurred alike (along X here, then
+        // along Y below), then divided.
+        let blur_x = |src: &[f64]| -> Vec<(f64, f64)> {
+            let mut out = vec![(0.0, 0.0); src.len()];
+            for j in 0..ny {
+                for i in 0..nx {
+                    let (mut s, mut w) = (0.0, 0.0);
+                    for (k, wk) in weights.iter().enumerate() {
+                        for sign in [-1i64, 1] {
+                            if k == 0 && sign == 1 {
+                                continue;
+                            }
+                            let ii = i as i64 + sign * k as i64;
+                            if ii < 0 || ii >= nx as i64 {
+                                continue;
+                            }
+                            let v = src[j * nx + ii as usize];
+                            if v.is_finite() {
+                                s += v * wk;
+                                w += wk;
+                            }
+                        }
+                    }
+                    out[j * nx + i] = (s, w);
+                }
+            }
+            out
+        };
+        let first = blur_x(&raw);
+        // Second pass over the first pass's (sum, weight) pairs.
+        let mut z = vec![90.0; raw.len()];
+        for j in 0..ny {
+            for i in 0..nx {
+                let (mut s, mut w) = (0.0, 0.0);
+                for (k, wk) in weights.iter().enumerate() {
+                    for sign in [-1i64, 1] {
+                        if k == 0 && sign == 1 {
+                            continue;
+                        }
+                        let jj = j as i64 + sign * k as i64;
+                        if jj < 0 || jj >= ny as i64 {
+                            continue;
+                        }
+                        let (fs, fw) = first[jj as usize * nx + i];
+                        s += fs * wk;
+                        w += fw * wk;
+                    }
+                }
+                let c = cliff[j * nx + i];
+                if c.is_finite() {
+                    z[j * nx + i] = c;
+                } else if w > 1e-12 {
+                    z[j * nx + i] = s / w;
+                    // A cell beside a cliff takes the cliff's slope: where a flat meets a wall
+                    // the level line at the flat's height runs between the two, and with one
+                    // corner of each grid cell steep and one gentle it would fall apart into
+                    // crumbs.
+                    let b = beside_cliff(i, j);
+                    if b > z[j * nx + i] {
+                        z[j * nx + i] = b;
+                    }
+                }
+            }
+        }
+        HeightMap { origin: m.origin, cell: h, nx, ny, z }
     }
 
     /// `p` lies in a grid cell with a blocked corner: the waterlines read blocked cells as the
@@ -104,11 +243,6 @@ impl Surface {
         }
         let (i, j) = (fi as usize, fj as usize);
         [(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)].iter().any(|&(a, b)| m.get(a, b).is_none_or(|z| !z.is_finite()))
-    }
-
-    fn finite_or_floor(&self, p: Vec2) -> f64 {
-        let z = self.map.sample_max(p);
-        if z.is_finite() { z } else { self.floor }
     }
 
     /// The region where the tool may sit at height `z` without touching the surface: loops of
@@ -195,23 +329,69 @@ impl Surface {
     }
 }
 
-/// Splits a polyline into pieces where `keep` holds.
-fn split_where(points: &[Vec3], keep: impl Fn(&Vec3) -> bool) -> Vec<Vec<Vec3>> {
+/// Splits a polyline into pieces where `keep` holds and `margin` is not negative. Where only the
+/// margin changes sign between two points, the piece ends (or starts) exactly where it crosses
+/// zero on the straight move between them, so two pass sets split by opposite margins (a slope
+/// limit seen from either side) end on the same line. Also returns whether every point was
+/// kept: the one piece is then the whole polyline (a closed loop stays closed). A piece's
+/// length does not tell: a loop that leaves the range only at its first point loses that point
+/// and its copy at the end, gains the two crossings, and keeps its length.
+pub(crate) fn split_where(points: &[Vec3], keep: impl Fn(&Vec3) -> bool, margin: impl Fn(Vec2) -> f64) -> (Vec<Vec<Vec3>>, bool) {
+    let xy = |p: &Vec3| Vec2::new(p.x, p.y);
+    let lerp = |a: &Vec3, b: &Vec3, t: f64| Vec3::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t);
+    let crossing = |a: &Vec3, b: &Vec3| {
+        // a's margin and b's have opposite signs: bisect the move to where it is zero.
+        let (mut lo, mut hi) = (0.0, 1.0);
+        let inside_a = margin(xy(a)) >= 0.0;
+        for _ in 0..30 {
+            let mid = (lo + hi) * 0.5;
+            if (margin(xy(&lerp(a, b, mid))) >= 0.0) == inside_a {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lerp(a, b, if inside_a { lo } else { hi })
+    };
     let mut out = Vec::new();
     let mut cur: Vec<Vec3> = Vec::new();
+    let mut prev: Option<(&Vec3, bool, bool)> = None;
+    let mut all_kept = true;
     for p in points {
-        if keep(p) {
+        let (k, m) = (keep(p), margin(xy(p)) >= 0.0);
+        all_kept &= k && m;
+        if let Some((a, ka, ma)) = prev
+            && ka
+            && k
+            && ma != m
+        {
+            if m {
+                cur.clear();
+            }
+            cur.push(crossing(a, p));
+        }
+        if k && m {
             cur.push(*p);
         } else if cur.len() >= 2 {
             out.push(std::mem::take(&mut cur));
         } else {
             cur.clear();
         }
+        prev = Some((p, k, m));
     }
     if cur.len() >= 2 {
         out.push(cur);
     }
-    out
+    let whole = all_kept && out.len() == 1;
+    (out, whole)
+}
+
+/// The margin of a slope limit at `p`: not negative where the slope is within `[lo, hi]`.
+fn slope_margin(surf: &Surface, slope: Option<(f64, f64)>, p: Vec2) -> f64 {
+    slope.map_or(1.0, |(lo, hi)| {
+        let s = surf.slope_deg(p);
+        (s - lo).min(hi - s)
+    })
 }
 
 /// How a Z level is cleared: contour-parallel rings at the stepover, or adaptively at the
@@ -490,13 +670,22 @@ fn drop_polyline(ctx: &Context, surf: &Surface, tool: &crate::tool::Tool, pts: &
         refine_span(&drop_at, a, b, ctx.tolerance, 16, &mut dropped);
     }
     let in_bounds = |p: &Vec3| polyline::set_contains(&surf.boundary, Vec2::new(p.x, p.y));
-    let in_slope = |p: &Vec3| {
-        slope.is_none_or(|(lo, hi)| {
-            let s = surf.slope_deg(Vec2::new(p.x, p.y));
-            s >= lo - 1e-9 && s <= hi + 1e-9
+    split_where(&dropped, in_bounds, |p| slope_margin(surf, slope, p))
+        .0
+        .into_iter()
+        .map(|mut piece| {
+            // A piece that stops where the slope crosses a limit ends part way along the straight
+            // move between two samples, which may sag below the surface by up to its chord
+            // error: that end is lifted onto the surface.
+            for k in [0, piece.len() - 1] {
+                let d = drop_at(Vec2::new(piece[k].x, piece[k].y));
+                if d.z > piece[k].z {
+                    piece[k].z = d.z;
+                }
+            }
+            simplify3(&piece, ctx.tolerance)
         })
-    };
-    split_where(&dropped, |p| in_bounds(p) && in_slope(p)).into_iter().map(|piece| simplify3(&piece, ctx.tolerance)).collect()
+        .collect()
 }
 
 /// Appends the tool's path from `a` to `b` (both on it) to `out`, `b` included: the straight
@@ -626,20 +815,52 @@ fn run_surface_passes(
 /// for the passes of the level above that lie within `reach` of it, so one wall is finished
 /// down to its bottom before the tool moves to another, and the tool steps down along the
 /// surface instead of retracting at every level.
-fn chain_nearest(levels: Vec<Vec<Pass>>, reach: f64) -> Vec<Pass> {
+///
+/// A slope limit cuts a level's contours into pieces, often short ones with small gaps. The
+/// pieces of a level that follow each other within `join` (as climb would link them along the
+/// surface) are kept together as a run, in their order, so the tool finishes a run before it
+/// moves on: chaining the pieces one by one would wander between the runs of a wall, stepping
+/// across its corners.
+fn chain_nearest(levels: Vec<Vec<Pass>>, reach: f64, join: f64) -> Vec<Pass> {
     let xy = |p: &Vec3| Vec2::new(p.x, p.y);
-    let mut items: Vec<(usize, Pass)> = Vec::new();
+    // Runs: (level, passes in order).
+    let mut items: Vec<(usize, Vec<Pass>)> = Vec::new();
     for (k, level) in levels.into_iter().enumerate() {
-        items.extend(level.into_iter().map(|p| (k, p)));
+        let mut run: Vec<Pass> = Vec::new();
+        for p in level {
+            let follows = run.last().is_some_and(|l: &Pass| {
+                !l.closed && !p.closed && l.points.last().zip(p.points.first()).is_some_and(|(a, b)| xy(a).dist(xy(b)) <= join)
+            });
+            if !follows && !run.is_empty() {
+                items.push((k, std::mem::take(&mut run)));
+            }
+            run.push(p);
+        }
+        if !run.is_empty() {
+            items.push((k, run));
+        }
     }
-    let bounds: Vec<Aabb2> =
-        items.iter().map(|(_, p)| polyline::bounds_of(std::slice::from_ref(&p.points.iter().map(xy).collect::<Poly>()))).collect();
-    // Whether two passes come within `reach` of each other (vertex to segment, both ways).
-    let near = |a: &Pass, b: &Pass| {
-        let one_way = |a: &Pass, b: &Pass| {
-            a.points.iter().any(|p| {
-                b.points.windows(2).any(|w| polyline::point_segment(xy(p), xy(&w[0]), xy(&w[1])).0 <= reach)
-                    || b.points.len() == 1 && b.points.first().is_some_and(|q| xy(q).dist(xy(p)) <= reach)
+    let first = |r: &[Pass]| r.first().and_then(|p| p.points.first()).copied();
+    let last = |r: &[Pass]| r.last().and_then(|p| p.points.last()).copied();
+    // A run that is one closed contour: it may start at any of its points.
+    fn closed(r: &[Pass]) -> Option<&Pass> {
+        match r {
+            [p] if p.closed => Some(p),
+            _ => None,
+        }
+    }
+    let bounds: Vec<Aabb2> = items
+        .iter()
+        .map(|(_, r)| polyline::bounds_of(std::slice::from_ref(&r.iter().flat_map(|p| p.points.iter().map(xy)).collect::<Poly>())))
+        .collect();
+    // Whether two runs come within `reach` of each other (vertex to segment, both ways).
+    let near = |a: &[Pass], b: &[Pass]| {
+        let one_way = |a: &[Pass], b: &[Pass]| {
+            a.iter().flat_map(|p| p.points.iter()).any(|p| {
+                b.iter().any(|q| {
+                    q.points.windows(2).any(|w| polyline::point_segment(xy(p), xy(&w[0]), xy(&w[1])).0 <= reach)
+                        || q.points.len() == 1 && q.points.first().is_some_and(|q| xy(q).dist(xy(p)) <= reach)
+                })
             })
         };
         one_way(a, b) || one_way(b, a)
@@ -649,7 +870,7 @@ fn chain_nearest(levels: Vec<Vec<Pass>>, reach: f64) -> Vec<Pass> {
         let dy = (a.min.y - b.max.y).max(b.min.y - a.max.y).max(0.0);
         (dx * dx + dy * dy).sqrt()
     };
-    // The passes each one waits for: those of the level above within reach.
+    // The runs each one waits for: those of the level above within reach.
     let waits: Vec<Vec<usize>> = (0..items.len())
         .map(|i| {
             let (k, p) = &items[i];
@@ -665,9 +886,9 @@ fn chain_nearest(levels: Vec<Vec<Pass>>, reach: f64) -> Vec<Pass> {
     let mut order: Vec<(usize, bool, usize)> = Vec::with_capacity(items.len());
     let mut at: Option<Vec2> = None;
     for _ in 0..items.len() {
-        // (pass, reversed, start index, distance)
+        // (run, reversed, start index, distance)
         let mut best: Option<(usize, bool, usize, f64)> = None;
-        for (i, (_, p)) in items.iter().enumerate() {
+        for (i, (_, r)) in items.iter().enumerate() {
             if done[i] || waits[i].iter().any(|j| !done[*j]) {
                 continue;
             }
@@ -681,52 +902,57 @@ fn chain_nearest(levels: Vec<Vec<Pass>>, reach: f64) -> Vec<Pass> {
                     best = Some((i, rev, start, d));
                 }
             };
-            if p.closed {
+            if let Some(p) = closed(r) {
                 for (s, q) in p.points.iter().enumerate() {
                     consider(false, s, q);
                 }
             } else {
-                if let Some(q) = p.points.first() {
-                    consider(false, 0, q);
+                if let Some(q) = first(r) {
+                    consider(false, 0, &q);
                 }
-                if let Some(q) = p.points.last() {
-                    consider(true, 0, q);
+                if let Some(q) = last(r) {
+                    consider(true, 0, &q);
                 }
             }
         }
-        // Every pass waits only for passes of a higher level, so one is always free.
+        // Every run waits only for runs of a higher level, so one is always free.
         let Some((i, rev, start, _)) = best else { break };
         done[i] = true;
-        let p = &items[i].1;
-        at = if p.closed {
-            p.points.get(start)
+        let r = &items[i].1;
+        at = if let Some(p) = closed(r) {
+            p.points.get(start).copied()
         } else if rev {
-            p.points.first()
+            first(r)
         } else {
-            p.points.last()
+            last(r)
         }
-        .map(xy);
+        .map(|p| xy(&p));
         order.push((i, rev, start));
     }
-    let mut slots: Vec<Option<Pass>> = items.into_iter().map(|(_, p)| Some(p)).collect();
-    let mut out = Vec::with_capacity(order.len());
+    let mut slots: Vec<Option<Vec<Pass>>> = items.into_iter().map(|(_, r)| Some(r)).collect();
+    let mut out = Vec::new();
     for (i, rev, start) in order {
-        let Some(mut p) = slots.get_mut(i).and_then(Option::take) else { continue };
+        let Some(mut run) = slots.get_mut(i).and_then(Option::take) else { continue };
         if rev {
-            p.points.reverse();
-        }
-        if p.closed && start > 0 && p.points.len() > 2 {
-            let looped = p.points.first() == p.points.last();
-            if looped {
-                p.points.pop();
-            }
-            let s = start.min(p.points.len() - 1);
-            p.points.rotate_left(s);
-            if looped && let Some(f) = p.points.first().copied() {
-                p.points.push(f);
+            run.reverse();
+            for p in &mut run {
+                p.points.reverse();
             }
         }
-        out.push(p);
+        for mut p in run {
+            if p.closed && start > 0 && p.points.len() > 2 {
+                let looped = p.points.first() == p.points.last();
+                if looped {
+                    p.points.pop();
+                }
+                let s = start.min(p.points.len() - 1);
+                p.points.rotate_left(s);
+                if looped && let Some(f) = p.points.first().copied() {
+                    p.points.push(f);
+                }
+            }
+            out.push(p);
+        }
     }
     out
 }
@@ -774,16 +1000,8 @@ fn waterline(
             if let Some(first) = pts.first().copied() {
                 pts.push(first);
             }
-            let keep = |p: &Vec3| {
-                polyline::set_contains(&surf.boundary, Vec2::new(p.x, p.y))
-                    && !surf.near_blocked(Vec2::new(p.x, p.y))
-                    && slope_opt.is_none_or(|(lo, hi)| {
-                        let s = surf.slope_deg(Vec2::new(p.x, p.y));
-                        s >= lo && s <= hi
-                    })
-            };
-            let pieces = split_where(&pts, keep);
-            let whole = pieces.len() == 1 && pieces[0].len() == pts.len();
+            let keep = |p: &Vec3| polyline::set_contains(&surf.boundary, Vec2::new(p.x, p.y)) && !surf.near_blocked(Vec2::new(p.x, p.y));
+            let (pieces, whole) = split_where(&pts, keep, |p| slope_margin(surf, slope_opt, p));
             for piece in pieces {
                 let simplified = simplify3(&piece, ctx.tolerance);
                 passes.push(Pass { points: simplified, closed: whole });
@@ -794,7 +1012,8 @@ fn waterline(
     // Zigzag (`both`): passes chained wall by wall, joined along the surface up to a tool
     // diameter apart.
     let zigzag = direction == Direction::Both;
-    let passes: Vec<Pass> = if zigzag { chain_nearest(per_level, tool.radius() * 2.0) } else { per_level.into_iter().flatten().collect() };
+    let passes: Vec<Pass> =
+        if zigzag { chain_nearest(per_level, tool.radius() * 2.0, stepdown * 2.0) } else { per_level.into_iter().flatten().collect() };
     let stay_down = if zigzag { (stepdown * 2.0).max(tool.radius() * 2.0) } else { stepdown * 2.0 };
     let lk = linker(op, ctx);
     let mut tp = Toolpath::new();
@@ -1186,7 +1405,8 @@ fn project(op: &Operation, ctx: &Context) -> Result<(Toolpath, Notice)> {
     let b = polyline::bounds_of(&outline).inflated(ctx.tool.radius());
     let floor = ctx.heights.bottom.min(ctx.model_z().0) - 1.0;
     let map = HeightMap::new(b, ctx.cell_for(&b), floor)?;
-    let surf = Surface { boundary: vec![polyline::rect(b.min, b.max)], map, floor };
+    let slope_sigma = (ctx.tool.radius() * 0.2).max(map.cell * 2.0);
+    let surf = Surface { boundary: vec![polyline::rect(b.min, b.max)], map, floor, slope: std::sync::OnceLock::new(), slope_sigma };
     let step = sample_step(ctx);
     let mut passes: Vec<Pass> = Vec::new();
     for l in &ctx.geometry.loops {
