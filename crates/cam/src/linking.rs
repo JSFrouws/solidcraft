@@ -538,3 +538,243 @@ fn ramp_track(pass: &Pass, zigzag: bool, length: f64, tol: f64) -> Vec<Vec3> {
     res.reverse();
     res
 }
+
+/// Most laps a ramp of [`guard_links_and_entries`] takes before the entry stays a plunge.
+const MAX_RAMP_LAPS: f64 = 1000.0;
+
+/// What [`guard_links_and_entries`] changed: links lifted over standing material, and straight
+/// entries turned into ramps (or, with nowhere to ramp, left as plunges).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Guarded {
+    pub links_lifted: usize,
+    pub entries_ramped: usize,
+    pub entries_plunged: usize,
+}
+
+/// Checks a roughing toolpath's links and entries against the stock as the moves before them
+/// leave it (`stock`, lowered move by move), so that neither takes more than the `stepdown`:
+/// - a stay-down link at a level's height that would cut through material standing more than
+///   the stepdown above it lifts over that material (plus the lift height, at least 1 mm);
+/// - a straight entry that would go down through more than the stepdown of uncut material
+///   ramps instead, back and forth along the start of the pass it enters (at the ramp's angle,
+///   each lap short enough that it takes no more than the stepdown), from just above that
+///   material. With `Ramp::Plunge` chosen, or no pass at least the tool's radius long to ramp
+///   along, it stays a plunge (and is counted).
+pub fn guard_links_and_entries(tp: &mut Toolpath, lk: &Linker, stock: &mut crate::simulate::StockMap, stepdown: f64) -> Result<Guarded> {
+    let mut g = Guarded::default();
+    if !(stepdown.is_finite() && stepdown > 0.0) {
+        return Ok(g);
+    }
+    let tool = lk.tool;
+    let f = &tool.feeds;
+    let tol = lk.tolerance.max(1e-6);
+    let lift = lk.linking.lift_height.max(1.0);
+    let ramp_tan = match lk.linking.ramp {
+        Ramp::Plunge => None,
+        Ramp::Helix { angle_deg, .. } | Ramp::Zigzag { angle_deg } | Ramp::Profile { angle_deg } => {
+            Some(angle_deg.clamp(0.1, 45.0).to_radians().tan())
+        }
+    };
+    let moves = std::mem::take(&mut tp.moves);
+    let mut cuts = Unswept::new(tool.radius());
+    let mut out = Toolpath { moves: Vec::with_capacity(moves.len()), ..tp.clone() };
+    let level = |a: Vec3, b: Vec3| (a.z - b.z).abs() < 1e-9;
+    let same_xy = |a: Vec3, b: Vec3| Vec2::new(a.x - b.x, a.y - b.y).len() < 1e-9;
+    for (i, m) in moves.iter().enumerate() {
+        let Some(a) = out.last_position() else {
+            out.push(*m)?;
+            continue;
+        };
+        let link = m.kind == MoveKind::Link && level(a, m.to) && !same_xy(a, m.to);
+        // A helix or a ramp starts with a straight move down to the level above: an entry too.
+        let entry = matches!(m.kind, MoveKind::Plunge | MoveKind::Link | MoveKind::Ramp) && same_xy(a, m.to) && m.to.z < a.z - 1e-9;
+        if !(link || entry) {
+            if m.kind != MoveKind::Rapid {
+                cuts.add(a, m.to);
+            }
+            out.push(*m)?;
+            continue;
+        }
+        let k0 = out.moves.len();
+        let mut from = a;
+        if link {
+            let depth = cuts.depth(stock, tool, a, m.to, stepdown);
+            if depth <= stepdown + tol {
+                cuts.add(a, m.to);
+                out.push(*m)?;
+                continue;
+            }
+            // Over the material and back down where the link ends.
+            let up = a.z + depth + lift;
+            for p in [Vec3::new(a.x, a.y, up), Vec3::new(m.to.x, m.to.y, up)] {
+                out.push(Move::new(MoveKind::Link, p, f.cutting))?;
+            }
+            g.links_lifted += 1;
+            from = Vec3::new(m.to.x, m.to.y, up);
+        }
+        // Going straight down from `from` to `m.to`.
+        let depth = cuts.depth(stock, tool, from, m.to, stepdown);
+        let deep = depth > stepdown * 1.1 + tol;
+        let track = match ramp_tan {
+            Some(t) if deep => entry_track(moves.get(i + 1..).unwrap_or_default(), m.to, stepdown / (2.0 * t) * 0.9),
+            _ => Vec::new(),
+        };
+        let track_len: f64 = track.windows(2).map(|w| w[0].dist(w[1])).sum();
+        // The ramp starts above the material along all of its track, not only where it began
+        // to go down: the stock can stand higher a little way along.
+        let mut high = depth;
+        if track_len >= tool.radius() {
+            for w in track.windows(2) {
+                let (p, q) = (Vec3::new(w[0].x, w[0].y, m.to.z), Vec3::new(w[1].x, w[1].y, m.to.z));
+                high = high.max(cuts.depth(stock, tool, p, q, stepdown));
+            }
+        }
+        // Laps needed (an even number, so the ramp ends where the pass starts).
+        let laps = ramp_tan.map_or(f64::INFINITY, |t| ((high + tol) / (track_len * t) / 2.0).ceil().max(1.0) * 2.0);
+        match ramp_tan {
+            Some(_) if deep && track_len >= tool.radius() && laps <= MAX_RAMP_LAPS => {
+                // Down through the air to just above the material (or up to it, after a lift
+                // lower than the stock along the track), then a ramp along the track and back,
+                // an even number of laps so it ends where the pass starts.
+                let top = m.to.z + high + tol;
+                if top < from.z - 1e-9 {
+                    out.push(Move::new(MoveKind::Plunge, Vec3::new(from.x, from.y, top), f.plunge))?;
+                } else if top > from.z + 1e-9 {
+                    out.push(Move::new(MoveKind::Link, Vec3::new(from.x, from.y, top), f.cutting))?;
+                }
+                let drop = top - m.to.z;
+                let total = laps * track_len;
+                let mut run = 0.0;
+                let mut at = Vec2::new(m.to.x, m.to.y);
+                for lap in 0..laps as usize {
+                    let legs: Vec<Vec2> =
+                        if lap % 2 == 0 { track.iter().skip(1).copied().collect() } else { track.iter().rev().skip(1).copied().collect() };
+                    for p in legs {
+                        run += at.dist(p);
+                        at = p;
+                        let z = top - drop * (run / total).min(1.0);
+                        out.push(Move::new(MoveKind::Ramp, Vec3::new(p.x, p.y, z), f.ramp))?;
+                    }
+                }
+                out.push(Move::new(MoveKind::Link, m.to, f.cutting))?;
+                g.entries_ramped += 1;
+            }
+            _ => {
+                if deep {
+                    g.entries_plunged += 1;
+                }
+                out.push(if link { Move::new(MoveKind::Plunge, m.to, f.plunge) } else { *m })?;
+            }
+        }
+        // The moves that replaced it cut the stock.
+        let mut p = a;
+        for q in out.moves.get(k0..).unwrap_or_default() {
+            cuts.add(p, q.to);
+            p = q.to;
+        }
+    }
+    cuts.sweep_all(stock, tool);
+    *tp = out;
+    Ok(g)
+}
+
+/// Cuts not yet swept into the stock, bucketed by where they are: a check sweeps only those
+/// that can reach the stock under the move it checks (lowering the stock is a minimum, so the
+/// order they are swept in does not matter).
+struct Unswept {
+    segs: Vec<(Vec3, Vec3)>,
+    swept: Vec<bool>,
+    buckets: std::collections::HashMap<(i64, i64), Vec<u32>>,
+    size: f64,
+    reach: f64,
+}
+
+impl Unswept {
+    fn new(r: f64) -> Unswept {
+        Unswept { segs: Vec::new(), swept: Vec::new(), buckets: Default::default(), size: (r * 4.0).max(1.0), reach: r }
+    }
+
+    /// The buckets of the XY box `a`–`b` grown by `grow`.
+    fn keys(&self, a: Vec3, b: Vec3, grow: f64) -> impl Iterator<Item = (i64, i64)> + use<> {
+        let k = |v: f64| (v / self.size).floor().clamp(-1.0e9, 1.0e9) as i64;
+        let (i0, i1) = (k(a.x.min(b.x) - grow), k(a.x.max(b.x) + grow));
+        let (j0, j1) = (k(a.y.min(b.y) - grow), k(a.y.max(b.y) + grow));
+        // A box spanning more than a few thousand buckets is not split finer than that.
+        let (i1, j1) = (i1.min(i0 + 4096), j1.min(j0 + 4096));
+        (j0..=j1).flat_map(move |j| (i0..=i1).map(move |i| (i, j)))
+    }
+
+    fn add(&mut self, a: Vec3, b: Vec3) {
+        let n = self.segs.len() as u32;
+        self.segs.push((a, b));
+        self.swept.push(false);
+        for key in self.keys(a, b, 0.0) {
+            self.buckets.entry(key).or_default().push(n);
+        }
+    }
+
+    /// The deepest material above the tool tip moving from `a` to `b` ([`StockMap::engagement`]).
+    /// Measured first on the stock as it is: with cuts not swept yet it holds more material than
+    /// is left, so a depth within `limit` there is within it after them. Only past it are the
+    /// cuts near the move swept and the depth measured again.
+    ///
+    /// [`StockMap::engagement`]: crate::simulate::StockMap::engagement
+    fn depth(&mut self, stock: &mut crate::simulate::StockMap, tool: &Tool, a: Vec3, b: Vec3, limit: f64) -> f64 {
+        let (d, _) = stock.engagement(tool, a, b, limit);
+        if d <= limit {
+            return d;
+        }
+        self.sweep_near(stock, tool, a, b);
+        stock.engagement(tool, a, b, limit).0
+    }
+
+    /// Sweeps every cut that can lower the stock under the tool moving from `a` to `b`.
+    fn sweep_near(&mut self, stock: &mut crate::simulate::StockMap, tool: &Tool, a: Vec3, b: Vec3) {
+        let mut near = Vec::new();
+        for key in self.keys(a, b, 2.0 * self.reach) {
+            let Some(list) = self.buckets.remove(&key) else { continue };
+            for k in list {
+                if let (Some(s), Some(&c)) = (self.swept.get_mut(k as usize), self.segs.get(k as usize))
+                    && !*s
+                {
+                    *s = true;
+                    near.push(c);
+                }
+            }
+        }
+        stock.cut_many(tool, &near);
+    }
+
+    fn sweep_all(&mut self, stock: &mut crate::simulate::StockMap, tool: &Tool) {
+        let left: Vec<(Vec3, Vec3)> = self.segs.iter().zip(&self.swept).filter(|(_, s)| !**s).map(|(c, _)| *c).collect();
+        stock.cut_many(tool, &left);
+        self.swept.iter_mut().for_each(|s| *s = true);
+        self.buckets.clear();
+    }
+}
+
+/// The XY track a ramp into `start` may run along: where the moves after it go (the pass that
+/// follows, or a helix or ramp that goes on down), up to the first rapid or the first that
+/// rises above `start`, at most `length` long, beginning at `start`. Those moves keep the tool
+/// centre where it may be at their height, so above it, where the ramp runs, it may be too.
+fn entry_track(after: &[Move], start: Vec3, length: f64) -> Vec<Vec2> {
+    let mut track = vec![Vec2::new(start.x, start.y)];
+    let mut left = length;
+    for m in after {
+        if m.kind == MoveKind::Rapid || m.to.z > start.z + 1e-9 || left <= 0.0 {
+            break;
+        }
+        let (Some(&last), p) = (track.last(), Vec2::new(m.to.x, m.to.y)) else { break };
+        let d = last.dist(p);
+        if d <= 1e-12 {
+            continue;
+        }
+        if d >= left {
+            track.push(last + (p - last) * (left / d));
+            break;
+        }
+        left -= d;
+        track.push(p);
+    }
+    track
+}
