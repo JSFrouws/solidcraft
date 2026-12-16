@@ -1204,6 +1204,9 @@ pub(crate) fn scallop_with(op: &Operation, ctx: &Context, stepover: f64, directi
     } else {
         boundary.clone()
     };
+    // A stand-in map of one blocked cell: the rings are dropped exactly, and neither
+    // `drop_polyline` (without a slope range) nor `run_surface_passes` reads `surf.map`. If either
+    // comes to read it, Scallop needs a real map here.
     let map = HeightMap { origin: b.min, cell: 1.0, nx: 1, ny: 1, z: vec![BLOCKED] };
     let slope_sigma = (tool.radius() * 0.2).max(map.cell * 2.0);
     let surf = Surface { boundary: held, map, floor, slope: std::sync::OnceLock::new(), slope_sigma };
