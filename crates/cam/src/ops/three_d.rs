@@ -613,11 +613,12 @@ fn drop_polyline(ctx: &Context, surf: &Surface, tool: &crate::tool::Tool, pts: &
             // A piece that stops where the slope crosses a limit ends part way along the straight
             // move between two samples, which may sag below the surface by up to its chord
             // error: that end is lifted onto the surface.
-            for k in [0, piece.len() - 1] {
-                let d = drop_at(Vec2::new(piece[k].x, piece[k].y));
-                if d.z > piece[k].z {
-                    piece[k].z = d.z;
-                }
+            let lift = |end: &mut Vec3| end.z = end.z.max(drop_at(Vec2::new(end.x, end.y)).z);
+            if let Some(end) = piece.first_mut() {
+                lift(end);
+            }
+            if let Some(end) = piece.last_mut() {
+                lift(end);
             }
             simplify3(&piece, ctx.tolerance)
         })

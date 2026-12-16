@@ -2880,7 +2880,9 @@ fn simulate_show(s: &mut Session, p: &Value) -> Result<Value> {
             cam::simulate::model_map(&model, &stock.map, floor)
         });
         // The depth check on the stock `cam.simulate` uses (its grid, not the view's), so the
-        // view marks exactly the moves the report counts.
+        // view marks exactly the moves the report counts at `cam.simulate`'s default tolerance,
+        // 0.05; a report run at another tolerance builds its stock on another grid and may count
+        // a few moves differently.
         let (_, report_stock, _) = start_stock(s, &st, None, 0.05).map_err(|e| bad(cmd, e.to_string()))?;
         let (over_depth, steps) = program_over_depth(&st, &ops, &report_stock);
         let over_depth_worst = cam::simulate::OverDepthWorst::of(&over_depth, &ops, &steps);

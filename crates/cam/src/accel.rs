@@ -88,7 +88,7 @@ fn wanted() -> bool {
 /// none), and those where a neighbour's height differs by more than four cells. There the
 /// surface is nearly vertical between neighbours (a wall's foot, an edge running off the part)
 /// and the height is ill-conditioned: a rounding of the accelerator's position moves it across
-/// the wall. Together they are about one cell in a hundred.
+/// the wall. Together they are one to three cells in a hundred.
 pub fn recheck(map: &HeightMap, unsure: &[bool]) -> Vec<bool> {
     let (nx, ny, steep) = (map.nx, map.ny, map.cell * 4.0);
     let mut out = vec![false; map.z.len()];
