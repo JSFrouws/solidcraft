@@ -683,6 +683,13 @@ impl OpKind {
         }
     }
 
+    /// Whether the operation cuts into the model on purpose, with any tool: a thread past the
+    /// hole's modelled wall, a trace or an engraving below the surface along a sketch's curves.
+    /// The simulation's check along the moves ([`crate::simulate::move_gouges`]) leaves these out.
+    pub fn cuts_into_model(&self) -> bool {
+        matches!(self, OpKind::Thread { .. } | OpKind::Trace { .. } | OpKind::Engrave { .. })
+    }
+
     /// Whether the operation reads the model's surface (needs meshes).
     pub fn needs_model(&self) -> bool {
         !matches!(

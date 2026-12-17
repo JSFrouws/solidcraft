@@ -2668,6 +2668,17 @@ fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(k) = program.iter().position(|o| o.id == op.id) {
             rep.set_over_depth(&over_depth, &program, &steps, Some(k));
         }
+        // A thread, a trace or an engraving goes into the model on purpose.
+        if op.kind.cuts_into_model() {
+            (rep.gouge_moves, rep.gouge_move_worst) = (0, None);
+        }
+        if let Some(w) = &mut rep.gouge_move_worst {
+            w.operation = Some(op.id);
+            if total.gouge_move_worst.is_none_or(|t| w.depth_mm > t.depth_mm) {
+                total.gouge_move_worst = Some(*w);
+            }
+        }
+        total.gouge_moves += rep.gouge_moves;
         total.removed_volume_mm3 += rep.removed_volume_mm3;
         total.rapid_collisions += rep.rapid_collisions;
         total.shank_collisions += rep.shank_collisions;

@@ -418,6 +418,13 @@ pub struct SimulationReport {
     /// Where the deepest gouge is (x, y of the cell, the model's height there).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gouge_at: Option<Vec3>,
+    /// 3-axis feed moves of an end mill that take the tool into the model ([`move_gouges`]), and
+    /// the deepest of them. The exact check along the moves: it sees a wall cut from the side,
+    /// which the gouged cells leave out.
+    #[serde(default)]
+    pub gouge_moves: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gouge_move_worst: Option<MoveGouge>,
     pub rapid_collisions: usize,
     pub shank_collisions: usize,
     pub holder_collisions: usize,
@@ -435,6 +442,21 @@ pub struct SimulationReport {
     pub over_depth_moves: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub over_depth_worst: Option<OverDepthWorst>,
+}
+
+/// The deepest move into the model ([`move_gouges`]).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MoveGouge {
+    /// The operation's id, when the caller of [`simulate`] filled it in, and the move's index in
+    /// its toolpath (as `cam.simulate.show` takes them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<u64>,
+    #[serde(rename = "move")]
+    pub move_index: usize,
+    /// Where the tool tip is deepest, and how far below the height at which the tool would touch
+    /// the model there (mm): beside a wall, the height of the wall above the tip.
+    pub at: Vec3,
+    pub depth_mm: f64,
 }
 
 /// The depth check: a cutting move counts as too deep when it takes more than this multiple of
@@ -663,6 +685,9 @@ pub fn simulate(
                 prev = Some(m.to);
             }
             (rep.shank_collisions, rep.holder_collisions) = body_collisions(mesh, tool, tp, start, tol);
+            if let Some(mesh) = mesh {
+                (rep.gouge_moves, rep.gouge_move_worst) = move_gouges(mesh, tool, tp, start, tol);
+            }
             return finish_report(stock, model, before, &start_z, tol, rep);
         }
     }
@@ -699,6 +724,9 @@ pub fn simulate(
     }
     stock.cut_many(tool, &batch);
     (rep.shank_collisions, rep.holder_collisions) = body_collisions(mesh, tool, tp, start, tol);
+    if let Some(mesh) = mesh {
+        (rep.gouge_moves, rep.gouge_move_worst) = move_gouges(mesh, tool, tp, start, tol);
+    }
     finish_report(stock, model, before, &start_z, tol, rep)
 }
 
@@ -747,6 +775,64 @@ fn body_collisions(mesh: Option<&DropMesh>, tool: &Tool, tp: &Toolpath, start: O
         (shank, holder)
     });
     (hits.iter().filter(|h| h.0).count(), hits.iter().filter(|h| h.1).count())
+}
+
+/// The 3-axis feed moves that take an end mill into the model: how many, and the deepest. The
+/// tool is dropped on the model along each move, as the toolpaths are made, so a wall cut from
+/// the side is seen however steep it is ([`gouges`] cannot tell it from a wall between two
+/// columns). Rapids are left to the check against the stock.
+///
+/// The model's facets and the toolpath may each be `tol` off the surface, so the dropped tool is
+/// narrower by `2 tol` all round and a move counts past `2 tol` deep: a tool running along a
+/// wall cuts nothing. A chord of `√(8 r tol)` is `tol` deep, and the samples are no further
+/// apart, so a cut `3 tol` into a wall is always found.
+///
+/// Only end mills: a drill, a chamfer tool or an engraver is meant to cut into the model. So is
+/// an end mill in a thread, a trace or an engraving ([`crate::ops::OpKind::cuts_into_model`]):
+/// `cam.simulate` leaves those operations out.
+pub fn move_gouges(mesh: &DropMesh, tool: &Tool, tp: &Toolpath, start: Option<Vec3>, tol: f64) -> (usize, Option<MoveGouge>) {
+    if tp.laser || mesh.is_empty() || !tool.is_end_mill() {
+        return (0, None);
+    }
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    let mut probe = tool.clone();
+    let slack = 2.0 * tol;
+    probe.diameter = (tool.diameter - 2.0 * slack).max(tool.diameter * 0.5);
+    let step = (8.0 * probe.radius() * tol).sqrt().max(1e-3);
+    let mut spans: Vec<(usize, Vec3, Vec3)> = Vec::with_capacity(tp.moves.len());
+    let mut prev = start;
+    for (i, m) in tp.moves.iter().enumerate() {
+        let from = prev.unwrap_or(m.to);
+        // Above the model's top nothing can be cut.
+        if m.kind != MoveKind::Rapid && (m.axis - z).len() < 1e-6 && from.z.min(m.to.z) < mesh.bounds.max.z - slack {
+            spans.push((i, from, m.to));
+        }
+        prev = Some(m.to);
+    }
+    let found = crate::par::map(&spans, |&(i, from, to)| {
+        // Straight down, the end is the deepest point.
+        let flat = Vec2::new(to.x - from.x, to.y - from.y).len();
+        let n = if flat < 1e-9 { 1 } else { ((to - from).len() / step).ceil().clamp(1.0, 10_000.0) as usize };
+        let mut worst: Option<MoveGouge> = None;
+        for k in 1..=n {
+            let p = if k == n { to } else { from.lerp(to, k as f64 / n as f64) };
+            if let Some(c) = mesh.drop_z(&probe, Vec2::new(p.x, p.y), p.z + slack)
+                && c.z - p.z > worst.map_or(slack, |w| w.depth_mm)
+            {
+                worst = Some(MoveGouge { operation: None, move_index: i, at: p, depth_mm: c.z - p.z });
+            }
+        }
+        worst
+    });
+    let mut count = 0;
+    let mut worst: Option<MoveGouge> = None;
+    for g in found.into_iter().flatten() {
+        count += 1;
+        if worst.is_none_or(|w| g.depth_mm > w.depth_mm) {
+            worst = Some(g);
+        }
+    }
+    (count, worst)
 }
 
 /// The volumes, rest material, uncut area and gouges of a finished sweep.
@@ -848,6 +934,7 @@ impl SimulationReport {
         }
         n.value("gouge_cells", self.gouge_cells);
         n.value("gouge_max_mm", r3(self.gouge_max_mm));
+        n.value("gouge_moves", self.gouge_moves);
         n.value("rapid_collisions", self.rapid_collisions);
         n.value("shank_collisions", self.shank_collisions);
         n.value("holder_collisions", self.holder_collisions);
@@ -865,6 +952,21 @@ impl SimulationReport {
                     .limit(r3(self.gouge_max_mm))
                     .suggest(serde_json::json!({"gouge_at": self.gouge_at})),
             );
+        }
+        if let Some(w) = &self.gouge_move_worst {
+            let mut i = Issue::error(
+                "gouge_move",
+                format!(
+                    "{} moves take the tool into the model, the deepest {:.3} mm below its surface at x {:.2}, y {:.2}, z {:.2} (move {})",
+                    self.gouge_moves, w.depth_mm, w.at.x, w.at.y, w.at.z, w.move_index
+                ),
+            )
+            .limit(r3(w.depth_mm));
+            if let Some(op) = w.operation {
+                i = i.suggest(serde_json::json!({"command": "cam.simulate.show", "operation": op, "move": w.move_index}));
+            }
+            n.value("gouge_move_max_mm", r3(w.depth_mm));
+            n.issue(i);
         }
         if let Some(p) = self.uncut_at.filter(|_| self.uncut_area_mm2 > UNCUT_WARN_MM2) {
             n.issue(

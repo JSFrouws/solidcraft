@@ -2822,7 +2822,89 @@ fn roughing_keeps_the_tool_off_the_part_at_its_open_edge() {
             }
         }
         assert!(worst.0 <= 0.1, "terrain {seed}, {name}: the tool cuts {:.2} mm into the part at {:?}", worst.0, worst.1);
+        // The simulation's own check along the moves agrees.
+        assert_eq!(crate::simulate::move_gouges(&mesh, &tool, &tp, None, 0.05), (0, None), "terrain {seed}, {name}");
     }
+}
+
+#[test]
+fn the_simulation_reports_a_wall_cut_from_the_side() {
+    // A 6 mm flat along the side of a 20 × 20 × 10 block, its edge 0.2 mm inside the wall: the
+    // columns beside a wall are never counted as gouged, so only the check along the moves
+    // sees it.
+    let mesh = DropMesh::new(&box_mesh(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 20.0, 10.0)));
+    let shape = StockShape::Box { min: Vec3::new(-8.0, -8.0, 0.0), max: Vec3::new(28.0, 28.0, 10.0) };
+    let run = |tool: &Tool, tp: &Toolpath| {
+        let mut stock = StockMap::new(&shape, 0.25).unwrap();
+        let model = model_map(&mesh, &stock.map, -1.0);
+        simulate(&mut stock, tool, tp, None, Some(&model), Some(&mesh), None, 0.05).unwrap()
+    };
+    let along = |y: f64| {
+        let mut tp = Toolpath::new();
+        tp.rapid(Vec3::new(-6.0, y, 15.0)).unwrap();
+        tp.push(crate::toolpath::Move::new(MoveKind::Plunge, Vec3::new(-6.0, y, 2.0), 300.0)).unwrap();
+        tp.cut(Vec3::new(26.0, y, 2.0), 1000.0).unwrap();
+        tp.rapid(Vec3::new(26.0, y, 15.0)).unwrap();
+        tp
+    };
+    let tool = flat(6.0);
+    let rep = run(&tool, &along(-2.8));
+    assert_eq!((rep.gouge_cells, rep.gouge_moves), (0, 1), "{rep:?}");
+    let w = rep.gouge_move_worst.unwrap();
+    assert!(w.move_index == 2 && close(w.depth_mm, 8.0, 1e-9) && close(w.at.y, -2.8, 1e-9), "{w:?}");
+    assert!(rep.notice().issues.iter().any(|i| i.code == "gouge_move"), "{:?}", rep.notice().issues);
+    // Along the wall, and within the tolerance of it, nothing is cut.
+    for y in [-3.0, -2.95, -2.91] {
+        let rep = run(&tool, &along(y));
+        assert_eq!((rep.gouge_moves, rep.gouge_move_worst), (0, None), "y {y}");
+    }
+    // A diagonal across a corner, in by 0.2 mm half way along one long move.
+    let mut tp = Toolpath::new();
+    let off = (3.0 - 0.2) / 2.0f64.sqrt();
+    tp.rapid(Vec3::new(-off - 4.0, -off + 4.0, 15.0)).unwrap();
+    tp.push(crate::toolpath::Move::new(MoveKind::Plunge, Vec3::new(-off - 4.0, -off + 4.0, 2.0), 300.0)).unwrap();
+    tp.cut(Vec3::new(-off + 4.0, -off - 4.0, 2.0), 1000.0).unwrap();
+    assert_eq!(run(&tool, &tp).gouge_moves, 1);
+    // A drill is meant to cut into the model, and rapids are checked against the stock.
+    let mut tp = Toolpath::new();
+    tp.rapid(Vec3::new(10.0, 10.0, 15.0)).unwrap();
+    tp.push(crate::toolpath::Move::new(MoveKind::Plunge, Vec3::new(10.0, 10.0, 2.0), 300.0)).unwrap();
+    assert_eq!(run(&tool, &tp).gouge_moves, 1);
+    assert_eq!(run(&Tool::new(1, "drill", ToolKind::Drill { tip_angle_deg: 118.0 }, 6.0), &tp).gouge_moves, 0);
+    let mut rapid = tp.clone();
+    rapid.moves[1].kind = MoveKind::Rapid;
+    let rep = run(&tool, &rapid);
+    assert_eq!((rep.gouge_moves, rep.rapid_collisions), (0, 1), "{rep:?}");
+    // The kinds `cam.simulate` leaves out, as they cut into the model on purpose.
+    let cuts_in = |ty: &str| serde_json::from_value::<OpKind>(serde_json::json!({ "type": ty })).unwrap().cuts_into_model();
+    assert!(["thread", "trace", "engrave"].iter().all(|t| cuts_in(t)));
+    assert!(!["contour2d", "pocket2d", "slot", "pocket3d", "scallop"].iter().any(|t| cuts_in(t)));
+}
+
+#[test]
+fn no_3d_operation_is_reported_as_cutting_into_the_model() {
+    // 3D operations with each kind of end mill, on smooth, boxy and bumpy parts. (A bull nose
+    // only on the box: its drops on a fine curved mesh take minutes over all of these.)
+    let parts = [dome_on_a_slab(), box_mesh(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 20.0, 10.0))].map(|m| DropMesh::new(&m));
+    let bumpy = bumpy_terrain(4).0;
+    let mut ran = 0;
+    for mesh in parts.iter().chain([&bumpy]) {
+        for tool in [flat(6.0), ball(6.0), Tool::new(1, "bull", ToolKind::BullNose { corner_radius: 1.0 }, 6.0)] {
+            for ty in ["pocket3d", "adaptive3d", "parallel", "contour3d", "steep_shallow", "scallop", "radial", "spiral", "morphed_spiral"] {
+                if matches!(tool.kind, ToolKind::BullNose { .. }) && mesh.tris.len() > 12 {
+                    continue;
+                }
+                let kind: OpKind = serde_json::from_value(serde_json::json!({ "type": ty })).unwrap();
+                let mut ctx = ctx_3d(&tool, mesh, heights(mesh.bounds.max.z + 2.0, mesh.bounds.min.z));
+                ctx.tolerance = 0.02;
+                let Ok((tp, _)) = generate(&op(kind), &ctx) else { continue };
+                let found = crate::simulate::move_gouges(mesh, &tool, &tp, None, 0.05);
+                assert_eq!(found, (0, None), "{ty} with {:?}", tool.kind);
+                ran += usize::from(tp.moves.len() > 10);
+            }
+        }
+    }
+    assert!(ran > 50, "{ran}");
 }
 
 /// The cells of an accelerator's map the CPU drops again: those the accelerator marked unsure,

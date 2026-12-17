@@ -137,7 +137,13 @@ feeds, tool changer, collets, rotary capacity, laser module) and the bodies and 
 
 `cam.simulate` sweeps every generated operation of a setup through a Z-map of the stock
 (3-axis moves cut; tilted moves are checked for fixture collisions) and reports removed volume,
-material left above the model, gouges, and rapids through stock. Every move, 3-axis or tilted,
+material left above the model, gouges, and rapids through stock. `gouge_cells` counts the stock's
+columns cut below the model; a column beside a steep wall is left out, as its height is
+ambiguous. So the feed moves of an end mill are also checked exactly: the tool is dropped on the
+model along each 3-axis move, and `gouge_moves` counts those that take it more than twice the
+`tolerance` (0.05 mm by default) into the model, from above or into a wall from the side
+(`gouge_move`, with the deepest move). Threads, traces and engravings go into the model on
+purpose and are left out, as are drills and chamfer tools. Every move, 3-axis or tilted,
 is checked for the shank (above the flutes) and the holder (above the overall length, when its
 diameter is set) meeting the model (`shank_collision`, `holder_collision`). A 3-axis move is
 checked every millimetre along it, and may touch a face by the tolerance. A shank no wider than
@@ -388,7 +394,7 @@ lists them.
 ## Notice codes
 
 `no_toolpath`, `tool_too_large`, `tool_too_short`, `below_bottom`, `tilt_limit`,
-`shank_collision`, `holder_collision`, `fixture_collision`, `rapid_collision`, `gouge`,
+`shank_collision`, `holder_collision`, `fixture_collision`, `rapid_collision`, `gouge`, `gouge_move`,
 `unknown_parameter` (with the nearest valid name), `machine_axes` (the machine has fewer axes
 than the operation needs), `not_generated`, `sketch_not_level`, `face_not_level`,
 `hole_not_aligned`, `generation_failed`, `accelerated` (info: the GPU did part of the work),
