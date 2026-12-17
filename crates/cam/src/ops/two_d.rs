@@ -2,9 +2,10 @@
 //! boring. They work on closed loops in the operation frame's XY and cut in flat levels.
 
 use solidcore_record::{Vec2, Vec3};
+use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
 
-use super::{Context, Direction, OpKind, Side, default_stepover, levels, orient_for, start_near};
+use super::{Context, Direction, OpKind, RingOrder, Side, default_stepover, levels, orient_for, start_near};
 use crate::linking::{Linker, Pass};
 use crate::notice::{Issue, Notice, r3};
 use crate::offset;
@@ -18,8 +19,8 @@ pub fn generate(op: &Operation, ctx: &Context) -> Result<(Toolpath, Notice)> {
         OpKind::Face { stepover, stepdown, angle_deg, direction, extension } => {
             face(op, ctx, *stepover, *stepdown, *angle_deg, *direction, *extension)
         }
-        OpKind::Pocket2d { stepover, stepdown, direction, inside_out, finishing_stepover } => {
-            pocket(op, ctx, *stepover, *stepdown, *direction, *inside_out, *finishing_stepover, None)
+        OpKind::Pocket2d { stepover, stepdown, direction, inside_out, ring_order, finishing_stepover } => {
+            pocket(op, ctx, *stepover, *stepdown, *direction, *inside_out, *ring_order, *finishing_stepover, None)
         }
         OpKind::Adaptive2d { optimal_load, stepdown, minimum_radius, direction } => {
             adaptive(op, ctx, *optimal_load, *stepdown, *minimum_radius, *direction)
@@ -152,6 +153,126 @@ fn face(
     Ok((tp, notice))
 }
 
+/// How far, in tool diameters, the tool may go at the cutting level through what is cleared
+/// already instead of lifting out and ramping in again.
+const CLEARED_LINK_DIAMETERS: f64 = 20.0;
+
+/// Hands out the rings of one level in the order to cut them, always the nearest of those whose
+/// turn it is. By depth, that is every ring of the deepest depth left. By area, it is every ring
+/// with nothing left to cut right beside it on its deeper side (its shallower side when cutting
+/// outside in), so the tool follows one part of the area to its end before it starts another.
+struct RingQueue {
+    rings: Vec<Poly>,
+    grids: Vec<polyline::SegmentGrid>,
+    boxes: Vec<Aabb2>,
+    /// Rings of a lower turn go first. By area they all have the same one.
+    turns: Vec<usize>,
+    /// How many rings each ring still waits for, and the rings that wait for it.
+    waits: Vec<usize>,
+    then: Vec<Vec<usize>>,
+    ready: Vec<usize>,
+    done: Vec<bool>,
+    /// Rings a stepover apart are within this of each other.
+    reach: f64,
+}
+
+/// The distance between two boxes (0 where they overlap).
+fn box_gap(a: &Aabb2, b: &Aabb2) -> f64 {
+    let dx = (a.min.x - b.max.x).max(b.min.x - a.max.x).max(0.0);
+    let dy = (a.min.y - b.max.y).max(b.min.y - a.max.y).max(0.0);
+    dx.hypot(dy)
+}
+
+impl RingQueue {
+    /// `rings` with their depths (0 is the area's edge), in order of depth.
+    fn new(rings: Vec<(usize, Poly)>, order: RingOrder, stepover: f64, inside_out: bool, tol: f64) -> RingQueue {
+        let (depths, rings): (Vec<usize>, Vec<Poly>) = rings.into_iter().unzip();
+        let n = rings.len();
+        let boxes: Vec<_> = rings.iter().map(|r| polyline::bounds(r)).collect();
+        let grids: Vec<_> = rings.iter().map(|r| polyline::SegmentGrid::new(std::slice::from_ref(r))).collect();
+        let reach = stepover * 1.05 + tol * 4.0;
+        let mut turns = vec![0usize; n];
+        let mut waits = vec![0usize; n];
+        let mut then = vec![Vec::new(); n];
+        match order {
+            RingOrder::ByDepth => {
+                // Areas that do not touch are still cut one by one.
+                let outers: Vec<usize> = (0..n).filter(|&k| depths[k] == 0 && polyline::is_ccw(&rings[k])).collect();
+                let deepest = depths.last().copied().unwrap_or(0);
+                for k in 0..n {
+                    let probe = polyline::interior_probe(&rings[k]);
+                    let area = outers.iter().position(|&o| polyline::contains(&rings[o], probe)).unwrap_or(0);
+                    turns[k] = area * (deepest + 1) + if inside_out { deepest - depths[k] } else { depths[k] };
+                }
+            }
+            RingOrder::ByArea => {
+                let beside = |a: usize, b: usize| {
+                    box_gap(&boxes[a], &boxes[b]) <= reach
+                        && (rings[a].iter().any(|p| grids[b].within(*p, reach)) || rings[b].iter().any(|p| grids[a].within(*p, reach)))
+                };
+                let mut from = 0;
+                for a in 0..n {
+                    while depths[from] + 1 < depths[a] {
+                        from += 1;
+                    }
+                    for b in from..a {
+                        if depths[b] + 1 == depths[a] && beside(a, b) {
+                            let (first, second) = if inside_out { (a, b) } else { (b, a) };
+                            waits[second] += 1;
+                            then[first].push(second);
+                        }
+                    }
+                }
+            }
+        }
+        let ready = (0..n).filter(|k| waits[*k] == 0).collect();
+        RingQueue { rings, grids, boxes, turns, waits, then, ready, done: vec![false; n], reach }
+    }
+
+    /// The next ring, the point on it to start at, and whether the tool goes there without
+    /// lifting. `down`: it stands at this level now.
+    fn next(&mut self, last: Option<Vec2>, down: bool, region: &[Poly], near: f64, far: f64) -> Option<(Poly, Vec2, bool)> {
+        let turn = self.ready.iter().map(|&k| self.turns[k]).min()?;
+        let mut best: Option<(bool, f64, usize, usize, Vec2)> = None; // (lifts, distance, slot, ring, start)
+        for (slot, &k) in self.ready.iter().enumerate().filter(|(_, k)| self.turns[**k] == turn) {
+            let ring = &self.rings[k];
+            let Some(from) = last else {
+                best = Some((true, 0.0, slot, k, ring.first().copied().unwrap_or_default()));
+                break;
+            };
+            let here = Aabb2 { min: from, max: from };
+            if best.as_ref().is_some_and(|b| !b.0 && box_gap(&here, &self.boxes[k]) >= b.1) {
+                continue;
+            }
+            let (d, start) = super::nearest_on(ring, from);
+            let stay = down && d <= far && polyline::segment_inside(region, from, start, 1e-6) && (d <= near || self.cleared(from, start));
+            if best.as_ref().is_none_or(|b| (!stay, d) < (b.0, b.1)) {
+                best = Some((!stay, d, slot, k, start));
+            }
+        }
+        let (lifts, _, slot, k, start) = best?;
+        self.ready.swap_remove(slot);
+        self.done[k] = true;
+        for &w in &self.then[k] {
+            self.waits[w] -= 1;
+            if self.waits[w] == 0 {
+                self.ready.push(w);
+            }
+        }
+        Some((self.rings[k].clone(), start, !lifts))
+    }
+
+    /// Whether the tool can go from `a` to `b` without a deeper bite than a ring takes: all the
+    /// way it stays within a stepover of rings that are cut. (Crossing no uncut ring is not
+    /// enough: a neck narrower than two stepovers has none along its middle.)
+    fn cleared(&self, a: Vec2, b: Vec2) -> bool {
+        super::sample_segment(a, b, self.reach * 0.25).into_iter().all(|p| {
+            let at = Aabb2 { min: p, max: p };
+            (0..self.rings.len()).any(|k| self.done[k] && box_gap(&at, &self.boxes[k]) <= self.reach && self.grids[k].within(p, self.reach))
+        })
+    }
+}
+
 /// Contour-parallel pocketing of `region` (the loops to clear, holes are islands). Shared by
 /// 2D pocketing and each level of 3D roughing. `cl_region` is where the tool centre may be:
 /// the region offset inward by the tool radius (and stock to leave).
@@ -164,6 +285,7 @@ pub fn pocket_level(
     stepover: f64,
     direction: Direction,
     inside_out: bool,
+    ring_order: RingOrder,
     from_z: f64,
     tol: f64,
 ) -> Result<usize> {
@@ -207,45 +329,29 @@ pub fn pocket_level(
             }
         }
     }
-    // Collect rings with their depth index; order innermost first within each connected area.
-    // Rings are grouped by the outermost ring that contains them.
-    let outers: Vec<&Poly> = family[0].iter().filter(|p| polyline::is_ccw(p)).collect();
-    let mut groups: Vec<Vec<(usize, Poly)>> = vec![Vec::new(); outers.len().max(1)];
-    for (depth, rings) in family.iter().enumerate() {
-        for ring in rings {
-            let probe = polyline::interior_probe(ring);
-            let g = outers.iter().position(|o| polyline::contains(o, probe)).unwrap_or(0);
-            if let Some(gr) = groups.get_mut(g) {
-                gr.push((depth, ring.clone()));
-            }
-        }
-    }
+    let rings: Vec<(usize, Poly)> =
+        family.into_iter().enumerate().flat_map(|(depth, level)| level.into_iter().filter(|p| p.len() >= 3).map(move |p| (depth, p))).collect();
+    let mut order = RingQueue::new(rings, ring_order, stepover, inside_out, tol);
+    // Consecutive rings are a stepover apart: stay down between them. Farther on, the tool
+    // stays down only where the way is cleared already.
+    let near = lk.linking.stay_down_distance.max(stepover * 3.0);
+    let far = near.max(lk.tool.diameter * CLEARED_LINK_DIAMETERS);
     let mut count = 0usize;
     let mut last: Option<Vec2> = tp.last_position().map(|p| Vec2::new(p.x, p.y));
-    for group in groups {
-        if group.is_empty() {
-            continue;
-        }
-        let ordered = super::order_rings(group, inside_out);
-        let mut passes = Vec::new();
-        for ring in ordered {
-            // Holes (clockwise in the normalized region) are islands: the tool runs around them
-            // the other way round, so orient by the ring's role.
-            let is_outer = polyline::is_ccw(&ring);
-            let oriented = orient_for(&ring, direction, is_outer);
-            let oriented = match last {
-                Some(l) => start_near(&oriented, l),
-                None => oriented,
-            };
-            last = oriented.first().copied();
-            passes.push(Pass { points: oriented.iter().map(|p| Vec3::new(p.x, p.y, z)).collect(), closed: true });
-            count += 1;
-        }
-        // Within one area, consecutive rings are a stepover apart: stay down between them.
+    let mut down = tp.last_position().is_some_and(|p| (p.z - z).abs() < 1e-9);
+    while let Some((ring, start, stay)) = order.next(last, down, cl_region, near, far) {
+        // Holes (clockwise in the normalized region) are islands: the tool runs around them
+        // the other way round, so orient by the ring's role.
+        let oriented = orient_for(&super::start_at(&ring, start), direction, polyline::is_ccw(&ring));
+        // Reversing a loop leaves its first point last: start there again.
+        let oriented = start_near(&oriented, start);
+        let pass = Pass { points: oriented.iter().map(|p| Vec3::new(p.x, p.y, z)).collect(), closed: true };
         let mut linking = lk.linking;
-        linking.stay_down_distance = linking.stay_down_distance.max(stepover * 3.0);
-        let lk2 = Linker { linking, ..*lk };
-        lk2.run(tp, &passes, Some(cl_region), from_z)?;
+        linking.stay_down_distance = if stay { far } else { 0.0 };
+        Linker { linking, ..*lk }.run(tp, &[pass], Some(cl_region), from_z)?;
+        last = tp.last_position().map(|p| Vec2::new(p.x, p.y));
+        down = true;
+        count += 1;
     }
     Ok(count)
 }
@@ -258,6 +364,7 @@ fn pocket(
     stepdown: f64,
     direction: Direction,
     inside_out: bool,
+    ring_order: RingOrder,
     finishing_stepover: f64,
     radius_override: Option<f64>,
 ) -> Result<(Toolpath, Notice)> {
@@ -282,7 +389,7 @@ fn pocket(
     let mut from_z = ctx.heights.feed;
     let mut rings = 0;
     for z in &zs {
-        rings += pocket_level(&mut tp, &lk, &cl, *z, stepover, direction, inside_out, from_z, ctx.tolerance)?;
+        rings += pocket_level(&mut tp, &lk, &cl, *z, stepover, direction, inside_out, ring_order, from_z, ctx.tolerance)?;
         from_z = *z;
     }
     if finishing_stepover > 0.0 {

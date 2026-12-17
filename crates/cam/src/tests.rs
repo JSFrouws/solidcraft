@@ -467,10 +467,25 @@ fn roughing_never_cuts_deeper_than_the_stepdown() {
     // them and cut both hills down to that level. Nor may the program cut into the part.
     use crate::simulate::over_depth;
     let tool = flat(8.0);
-    let pocket = OpKind::Pocket3d { stepover: 3.2, stepdown: 3.0, direction: Default::default(), flat_area_detection: false, order_by_depth: false };
+    let pocket = OpKind::Pocket3d {
+        stepover: 3.2,
+        stepdown: 3.0,
+        direction: Default::default(),
+        flat_area_detection: false,
+        order_by_depth: false,
+        ring_order: Default::default(),
+    };
     let adaptive =
         OpKind::Adaptive3d { optimal_load: 1.5, stepdown: 3.0, minimum_radius: 0.0, direction: Default::default(), flat_area_detection: true };
-    let cases = [0u64, 4, 7, 24].map(|s| (s, &pocket)).into_iter().chain([0u64, 3, 6, 17].map(|s| (s, &adaptive)));
+    let by_area = OpKind::Pocket3d {
+        stepover: 3.2,
+        stepdown: 3.0,
+        direction: Default::default(),
+        flat_area_detection: false,
+        order_by_depth: false,
+        ring_order: crate::ops::RingOrder::ByArea,
+    };
+    let cases = [0u64, 4, 7, 24].into_iter().flat_map(|s| [(s, &pocket), (s, &by_area)]).chain([0u64, 3, 6, 17].map(|s| (s, &adaptive)));
     for (seed, kind) in cases {
         let (mesh, tol) = bumpy_terrain(seed);
         let mut ctx = ctx_3d(&tool, &mesh, heights(mesh.bounds.max.z + 2.0, mesh.bounds.min.z));
@@ -793,7 +808,14 @@ fn cutting_bounds(tp: &Toolpath) -> (Vec3, Vec3) {
 fn pocket_2d_stays_inside_and_reaches_the_bottom() {
     let tool = flat(6.0);
     let ctx = ctx_2d(&tool, vec![rect(Vec2::new(0.0, 0.0), Vec2::new(40.0, 30.0))], heights(0.0, -6.0));
-    let o = op(OpKind::Pocket2d { stepover: 2.0, stepdown: 3.0, direction: Default::default(), inside_out: true, finishing_stepover: 0.0 });
+    let o = op(OpKind::Pocket2d {
+        stepover: 2.0,
+        stepdown: 3.0,
+        direction: Default::default(),
+        inside_out: true,
+        ring_order: Default::default(),
+        finishing_stepover: 0.0,
+    });
     let (tp, notice) = generate(&o, &ctx).unwrap();
     assert!(!tp.is_empty());
     let (lo, hi) = cutting_bounds(&tp);
@@ -818,7 +840,14 @@ fn pocket_with_a_stepover_over_the_radius_leaves_no_islands() {
     // 6..8 mm in uncut (the user's Flat Finish islands, 2026-11-22).
     let tool = flat(12.0);
     let ctx = ctx_2d(&tool, vec![rect(Vec2::new(0.0, 0.0), Vec2::new(42.0, 26.0))], heights(0.0, -1.0));
-    let o = op(OpKind::Pocket2d { stepover: 9.0, stepdown: 1.0, direction: Default::default(), inside_out: true, finishing_stepover: 0.0 });
+    let o = op(OpKind::Pocket2d {
+        stepover: 9.0,
+        stepdown: 1.0,
+        direction: Default::default(),
+        inside_out: true,
+        ring_order: Default::default(),
+        finishing_stepover: 0.0,
+    });
     let (tp, _) = generate(&o, &ctx).unwrap();
     let cuts: Vec<(Vec2, Vec2)> = tp
         .moves
@@ -852,7 +881,14 @@ fn pocket_with_a_stepover_over_the_radius_leaves_no_islands() {
 fn pocket_too_small_for_tool_reports_an_issue() {
     let tool = flat(12.0);
     let ctx = ctx_2d(&tool, vec![rect(Vec2::new(0.0, 0.0), Vec2::new(10.0, 10.0))], heights(0.0, -2.0));
-    let o = op(OpKind::Pocket2d { stepover: 2.0, stepdown: 3.0, direction: Default::default(), inside_out: true, finishing_stepover: 0.0 });
+    let o = op(OpKind::Pocket2d {
+        stepover: 2.0,
+        stepdown: 3.0,
+        direction: Default::default(),
+        inside_out: true,
+        ring_order: Default::default(),
+        finishing_stepover: 0.0,
+    });
     let (tp, notice) = generate(&o, &ctx).unwrap();
     assert!(tp.is_empty());
     assert!(notice.issues.iter().any(|i| i.code == "tool_too_large"), "{:?}", notice.issues);
@@ -1707,7 +1743,14 @@ fn pocket3d_roughs_around_a_box_without_gouging_it() {
     let tool = flat(6.0);
     let mut ctx = ctx_3d(&tool, &mesh, heights(12.0, 0.0));
     ctx.stock = StockShape::Box { min: Vec3::new(-10.0, -10.0, 0.0), max: Vec3::new(30.0, 30.0, 12.0) };
-    let o = op(OpKind::Pocket3d { stepover: 3.0, stepdown: 4.0, direction: Default::default(), flat_area_detection: true, order_by_depth: false });
+    let o = op(OpKind::Pocket3d {
+        stepover: 3.0,
+        stepdown: 4.0,
+        direction: Default::default(),
+        flat_area_detection: true,
+        order_by_depth: false,
+        ring_order: Default::default(),
+    });
     let (tp, notice) = generate(&o, &ctx).unwrap();
     assert!(!tp.is_empty());
     assert_eq!(notice.status(), "ok", "{:?}", notice.issues);
@@ -1982,8 +2025,22 @@ fn hostile_params_never_panic() {
     let tool = flat(6.0);
     let ctx = ctx_2d(&tool, vec![rect(Vec2::new(0.0, 0.0), Vec2::new(40.0, 30.0))], heights(0.0, -6.0));
     for kind in [
-        OpKind::Pocket2d { stepover: f64::NAN, stepdown: 3.0, direction: Default::default(), inside_out: true, finishing_stepover: 0.0 },
-        OpKind::Pocket2d { stepover: -2.0, stepdown: f64::INFINITY, direction: Default::default(), inside_out: true, finishing_stepover: 0.0 },
+        OpKind::Pocket2d {
+            stepover: f64::NAN,
+            stepdown: 3.0,
+            direction: Default::default(),
+            inside_out: true,
+            ring_order: Default::default(),
+            finishing_stepover: 0.0,
+        },
+        OpKind::Pocket2d {
+            stepover: -2.0,
+            stepdown: f64::INFINITY,
+            direction: Default::default(),
+            inside_out: true,
+            ring_order: Default::default(),
+            finishing_stepover: 0.0,
+        },
         OpKind::Face { stepover: 1e-12, stepdown: 1e-12, angle_deg: f64::NAN, direction: Default::default(), extension: 0.0 },
         OpKind::Parallel { stepover: 0.0, angle_deg: 0.0, direction: Default::default(), slope_min_deg: 0.0, slope_max_deg: 90.0 },
         OpKind::Thread { pitch: 1.0, passes: 1, external: false },
@@ -2214,7 +2271,14 @@ fn helix_entries_stay_inside_their_region() {
     assert!(reach <= 1.0 + 1e-6, "the tool centre reaches {reach} mm from the hole's centre");
     // A 2D pocket: no move below the top leaves the region the tool centre may visit.
     let ctx = ctx_2d(&tool, vec![rect(Vec2::new(0.0, 0.0), Vec2::new(12.0, 6.0))], heights(0.0, -3.0));
-    let o = op(OpKind::Pocket2d { stepover: 0.0, stepdown: 1.0, direction: Direction::Climb, inside_out: true, finishing_stepover: 0.0 });
+    let o = op(OpKind::Pocket2d {
+        stepover: 0.0,
+        stepdown: 1.0,
+        direction: Direction::Climb,
+        inside_out: true,
+        ring_order: Default::default(),
+        finishing_stepover: 0.0,
+    });
     let (tp, _) = generate(&o, &ctx).unwrap();
     for m in tp.moves.iter().filter(|m| m.kind != MoveKind::Rapid && m.to.z < -1e-6) {
         assert!(m.to.x >= 1.0 - 1e-6 && m.to.x <= 11.0 + 1e-6 && m.to.y >= 1.0 - 1e-6 && m.to.y <= 5.0 + 1e-6, "{m:?} leaves the pocket");
@@ -2620,7 +2684,14 @@ fn a_selected_pocket_floor_leaves_its_island_standing() {
     hole.reverse();
     ctx.geometry.loops = polyline::normalize_set(&[polyline::rect(Vec2::new(0.0, 0.0), Vec2::new(40.0, 30.0)), hole]);
     ctx.boundary = Plan::fixed(Source::Selection, Containment::Inside);
-    let o = op(OpKind::Pocket3d { stepover: 0.8, stepdown: 1.0, direction: Default::default(), flat_area_detection: true, order_by_depth: false });
+    let o = op(OpKind::Pocket3d {
+        stepover: 0.8,
+        stepdown: 1.0,
+        direction: Default::default(),
+        flat_area_detection: true,
+        order_by_depth: false,
+        ring_order: Default::default(),
+    });
     let (tp, _) = generate(&o, &ctx).unwrap();
     assert!(!tp.is_empty());
     let mut prev: Option<Vec3> = None;
@@ -2688,7 +2759,14 @@ fn a_round_island_in_a_selected_pocket_is_left_standing() {
     ctx.boundary = Plan::fixed(Source::Selection, Containment::Inside);
     // The operation's own tolerance (the default), which sets a fine grid.
     ctx.tolerance = 0.01;
-    let o = op(OpKind::Pocket3d { stepover: 0.8, stepdown: 1.0, direction: Default::default(), flat_area_detection: true, order_by_depth: false });
+    let o = op(OpKind::Pocket3d {
+        stepover: 0.8,
+        stepdown: 1.0,
+        direction: Default::default(),
+        flat_area_detection: true,
+        order_by_depth: false,
+        ring_order: Default::default(),
+    });
     let (tp, _) = generate(&o, &ctx).unwrap();
     for m in tp.moves.iter().filter(|m| m.is_cutting()) {
         let d = ((m.to.x - 25.0).powi(2) + (m.to.y - 22.0).powi(2)).sqrt();
@@ -2740,7 +2818,14 @@ fn spindle_load_of_a_6mm_rough_in_6061_on_a_carvera() {
     // starts with a full-width cut; finishing has none.
     let a = OpKind::Adaptive3d { optimal_load: 0.9, stepdown: 30.0, minimum_radius: 0.0, direction: Default::default(), flat_area_detection: true };
     assert_eq!(engagement(&a, &t), Some(Engagement { ae: 0.9, ap: 22.0, slotting: false }));
-    let p = OpKind::Pocket3d { stepover: 0.0, stepdown: 0.0, direction: Default::default(), flat_area_detection: true, order_by_depth: false };
+    let p = OpKind::Pocket3d {
+        stepover: 0.0,
+        stepdown: 0.0,
+        direction: Default::default(),
+        flat_area_detection: true,
+        order_by_depth: false,
+        ring_order: Default::default(),
+    };
     assert_eq!(engagement(&p, &t).map(|e| (e.ae, e.slotting)), Some((6.0, true)));
 }
 
@@ -2793,7 +2878,14 @@ fn roughing_keeps_the_tool_off_the_part_at_its_open_edge() {
     // terrains lost a sliver up to 0.25 mm wide and 6.6 mm tall off the sheet's edge.
     let tool = flat(8.0);
     let probe = flat(8.0 - 0.04);
-    let pocket = OpKind::Pocket3d { stepover: 3.2, stepdown: 3.0, direction: Default::default(), flat_area_detection: false, order_by_depth: false };
+    let pocket = OpKind::Pocket3d {
+        stepover: 3.2,
+        stepdown: 3.0,
+        direction: Default::default(),
+        flat_area_detection: false,
+        order_by_depth: false,
+        ring_order: Default::default(),
+    };
     let adaptive =
         OpKind::Adaptive3d { optimal_load: 1.5, stepdown: 3.0, minimum_radius: 0.0, direction: Default::default(), flat_area_detection: true };
     let cases = [4u64, 13, 18].map(|s| (s, &pocket)).into_iter().chain([13u64, 21].map(|s| (s, &adaptive)));
@@ -2867,4 +2959,136 @@ fn a_tool_exactly_a_radius_beside_a_wall_stays_on_its_top_edge() {
             assert_eq!((jumps, on_top), (2, 133), "{:?} at y {y}", tool.kind);
         }
     }
+}
+
+/// The rings of one level of `region`, cut with an 8 mm flat end mill: the toolpath, the rings
+/// and how often the tool ramps or plunges in.
+fn ring_level(region: &[Vec<Vec2>], stepover: f64, order: crate::ops::RingOrder) -> (Toolpath, usize, usize) {
+    let tool = flat(8.0);
+    let mesh = box_mesh(Vec3::new(0.0, 0.0, -10.0), Vec3::new(1.0, 1.0, 0.0));
+    let mesh = DropMesh::new(&mesh);
+    let ctx = ctx_3d(&tool, &mesh, heights(0.0, -10.0));
+    let linking = crate::linking::Linking { ramp: crate::linking::Ramp::Plunge, ..Default::default() };
+    let lk = crate::linking::Linker { tool: &tool, heights: ctx.heights, linking, tolerance: 0.01 };
+    let mut tp = Toolpath::new();
+    let rings = crate::ops::two_d::pocket_level(&mut tp, &lk, region, -3.0, stepover, Default::default(), true, order, 0.0, 0.01).unwrap();
+    let entries = tp.moves.iter().filter(|m| m.kind == MoveKind::Plunge).count();
+    (tp, rings, entries)
+}
+
+/// Two 60 mm squares joined by a neck `neck` mm wide.
+fn dumbbell(neck: f64) -> Vec<Vec2> {
+    let (v, lo, hi) = (Vec2::new, 30.0 - neck / 2.0, 30.0 + neck / 2.0);
+    let left = [v(0.0, 60.0), v(0.0, 0.0), v(60.0, 0.0), v(60.0, lo)];
+    let right = [v(100.0, lo), v(100.0, 0.0), v(160.0, 0.0), v(160.0, 60.0), v(100.0, 60.0), v(100.0, hi), v(60.0, hi), v(60.0, 60.0)];
+    left.into_iter().chain(right).collect()
+}
+
+#[test]
+fn rings_go_by_depth_or_by_area_and_every_ring_is_cut_either_way() {
+    use crate::ops::RingOrder;
+    let region = [dumbbell(12.0)];
+    let family = crate::offset::inward_family(&region, 3.2, 0.01, 1000).unwrap();
+    let rings_drawn: Vec<(usize, &Vec<Vec2>)> = family.iter().enumerate().flat_map(|(d, l)| l.iter().map(move |r| (d, r))).collect();
+    let mut entries_of = Vec::new();
+    for order in [RingOrder::ByDepth, RingOrder::ByArea] {
+        let (tp, rings, entries) = ring_level(&region, 3.2, order);
+        assert_eq!(rings, rings_drawn.len(), "{order:?}: every ring once");
+        let cuts: Vec<(Vec2, Vec2)> = tp
+            .moves
+            .windows(2)
+            .filter(|w| w[1].kind == MoveKind::Cut)
+            .map(|w| (Vec2::new(w[0].to.x, w[0].to.y), Vec2::new(w[1].to.x, w[1].to.y)))
+            .collect();
+        // When each ring is cut, from the cut that runs through a point of it.
+        let mut when: Vec<(usize, usize)> = Vec::new();
+        for (depth, ring) in &rings_drawn {
+            let mut first = usize::MAX;
+            for p in crate::ops::three_d::resample_closed(ring, 100) {
+                let at = cuts.iter().position(|(a, b)| polyline::point_segment(p, *a, *b).0 < 0.02);
+                first = first.min(at.unwrap_or_else(|| panic!("{order:?}: {p:?} is not cut")));
+            }
+            when.push((first, *depth));
+        }
+        when.sort_unstable();
+        let by_depth = when.windows(2).all(|w| w[1].1 <= w[0].1);
+        assert_eq!(by_depth, order == RingOrder::ByDepth, "{order:?}: {when:?}");
+        entries_of.push(entries);
+    }
+    assert!(entries_of[1] <= 3 && entries_of[0] > 2 * entries_of[1], "entries by depth and by area: {entries_of:?}");
+}
+
+#[test]
+fn links_between_rings_never_cut_a_slot_through_a_neck() {
+    // Through a neck a little wider than the rings' spacing there is no ring along its middle:
+    // going straight through it at depth would be a cut of the tool's full width.
+    use crate::ops::RingOrder;
+    let stepover = 3.2;
+    for neck in [1.0, 3.0, 5.0, 6.0, 7.0, 9.0, 12.0] {
+        for order in [RingOrder::ByDepth, RingOrder::ByArea] {
+            let (tp, ..) = ring_level(&[dumbbell(neck)], stepover, order);
+            let mut cut: Vec<(Vec2, Vec2)> = Vec::new();
+            for w in tp.moves.windows(2) {
+                let (a, b) = (Vec2::new(w[0].to.x, w[0].to.y), Vec2::new(w[1].to.x, w[1].to.y));
+                if w[0].to.z > -3.0 + 1e-9 || w[1].to.z > -3.0 + 1e-9 {
+                    continue;
+                }
+                if w[1].kind == MoveKind::Link && a.dist(b) > stepover * 3.0 {
+                    for p in crate::ops::sample_segment(a, b, 0.5) {
+                        let d = cut.iter().map(|(c, e)| polyline::point_segment(p, *c, *e).0).fold(f64::INFINITY, f64::min);
+                        assert!(d <= stepover * 1.1, "{order:?}, neck {neck}: the link at {p:?} is {d:.2} mm from everything cut");
+                    }
+                }
+                cut.push((a, b));
+            }
+        }
+    }
+}
+
+#[test]
+fn rings_round_an_island_are_cut_without_lifting_at_every_side() {
+    // Between a pocket's wall and its island the rings part in two, outward and inward. The way
+    // from one side to the other over cleared ground needs no new entry, in either order.
+    let wall = polyline::circle(Vec2::new(0.0, 0.0), 60.0, 0.01);
+    let island: Vec<Vec2> = polyline::circle(Vec2::new(0.0, 0.0), 20.0, 0.01).into_iter().rev().collect();
+    for order in [crate::ops::RingOrder::ByDepth, crate::ops::RingOrder::ByArea] {
+        let (_, rings, entries) = ring_level(&[wall.clone(), island.clone()], 3.2, order);
+        assert!(rings >= 10, "{rings}");
+        assert_eq!(entries, 1, "{order:?}");
+    }
+}
+
+#[test]
+fn the_ring_order_is_a_choice_of_both_pocket_operations_and_old_designs_keep_theirs() {
+    for ty in ["pocket2d", "pocket3d"] {
+        let choices = OpKind::choices(ty);
+        let order = choices.iter().find(|c| c.0 == "ring_order").map(|c| c.1.clone());
+        assert_eq!(order, Some(vec!["by_depth".to_string(), "by_area".to_string()]), "{ty}");
+        let old: OpKind = serde_json::from_value(serde_json::json!({ "type": ty })).unwrap();
+        assert_eq!(serde_json::to_value(&old).unwrap()["ring_order"], "by_depth", "{ty}");
+    }
+}
+
+#[test]
+fn ordering_finely_drawn_rings_takes_no_time() {
+    // Rings of thousands of points, small ones far from large ones: asking a fine grid for the
+    // nearest edge of a far ring made this take minutes.
+    let blob = |c: Vec2, r: f64| -> Vec<Vec2> {
+        let n = 6000;
+        (0..n)
+            .map(|i| {
+                let a = std::f64::consts::TAU * i as f64 / n as f64;
+                c + Vec2::from_angle(a) * (r + 0.3 * (40.0 * a).sin())
+            })
+            .collect()
+    };
+    let t = std::time::Instant::now();
+    let region: Vec<Vec<Vec2>> = (0..6).map(|k| blob(Vec2::new(90.0 * k as f64, 0.0), 10.0 + 6.0 * k as f64)).collect();
+    let region = polyline::normalize_set(&region);
+    let family = crate::offset::inward_family(&region, 3.2, 0.01, 1000).unwrap();
+    let offsets = t.elapsed();
+    let (_, rings, _) = ring_level(&region, 3.2, crate::ops::RingOrder::ByArea);
+    assert!(rings >= family.len());
+    let spent = t.elapsed().saturating_sub(offsets * 2);
+    assert!(spent.as_secs_f64() < 5.0 + offsets.as_secs_f64(), "ordering took {spent:?} (offsets {offsets:?})");
 }

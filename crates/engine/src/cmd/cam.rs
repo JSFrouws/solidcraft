@@ -1697,7 +1697,7 @@ fn operation_kinds(_s: &mut Session, p: &Value) -> Result<Value> {
             "tolerance": 0.01, "stock_to_leave_radial": 0.0, "stock_to_leave_axial": 0.0, "rest_machining": false,
             "orientation": "{origin, z, x} relative to the WCS (3+2 work)",
         },
-        "notes": ["a parameter at 0 means its default (40 % of the diameter for a roughing stepover, 10 % for finishing, half the diameter for a stepdown)", "direction: climb | conventional | both (both = zigzag, no retract between passes)"],
+        "notes": ["a parameter at 0 means its default (40 % of the diameter for a roughing stepover, 10 % for finishing, half the diameter for a stepdown)", "direction: climb | conventional | both (both = zigzag, no retract between passes)", "ring_order (pocket2d, pocket3d): by_depth (every part of a level cleared evenly, ring depth by ring depth) | by_area (one part of it finished before the next: fewer retracts and entries, but one side is cleared while the other still stands)"],
     }))
 }
 

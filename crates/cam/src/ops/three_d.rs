@@ -8,7 +8,7 @@ use solidcraft_geom::prelude::*;
 
 use super::scallop_rings::Rule as ScallopRule;
 use super::two_d::{adaptive_level, pocket_level, raster_passes, round_corners};
-use super::{Context, Direction, OpKind, default_stepover, levels, sample_segment, simplify3};
+use super::{Context, Direction, OpKind, RingOrder, default_stepover, levels, sample_segment, simplify3};
 use crate::heightmap::HeightMap;
 use crate::linking::{Linker, Pass};
 use crate::notice::{Issue, Notice, r3};
@@ -23,9 +23,15 @@ pub fn generate(op: &Operation, ctx: &Context) -> Result<(Toolpath, Notice)> {
         return Err(CamError::Geometry("3D operations need the model's bodies in the setup".into()));
     }
     match &op.kind {
-        OpKind::Pocket3d { stepover, stepdown, direction, flat_area_detection, order_by_depth } => {
-            pocket3d(op, ctx, LevelMotion::Rings { stepover: *stepover }, *stepdown, *direction, *flat_area_detection, *order_by_depth)
-        }
+        OpKind::Pocket3d { stepover, stepdown, direction, flat_area_detection, order_by_depth, ring_order } => pocket3d(
+            op,
+            ctx,
+            LevelMotion::Rings { stepover: *stepover, order: *ring_order },
+            *stepdown,
+            *direction,
+            *flat_area_detection,
+            *order_by_depth,
+        ),
         OpKind::Adaptive3d { optimal_load, stepdown, minimum_radius, direction, flat_area_detection } => pocket3d(
             op,
             ctx,
@@ -399,7 +405,7 @@ fn slope_margin(surf: &Surface, slope: Option<(f64, f64)>, p: Vec2) -> f64 {
 /// optimal load with corners rounded to the minimum radius.
 #[derive(Clone, Copy)]
 enum LevelMotion {
-    Rings { stepover: f64 },
+    Rings { stepover: f64, order: RingOrder },
     Adaptive { load: f64, min_r: f64 },
 }
 
@@ -416,7 +422,7 @@ fn pocket3d(
     let tool = ctx.tool;
     let vtool = ctx.virtual_tool();
     let stepover = match motion {
-        LevelMotion::Rings { stepover } if stepover > 0.0 => stepover,
+        LevelMotion::Rings { stepover, .. } if stepover > 0.0 => stepover,
         LevelMotion::Adaptive { load, .. } if load > 0.0 => load,
         LevelMotion::Rings { .. } => default_stepover(tool, false),
         LevelMotion::Adaptive { .. } => tool.diameter * 0.2,
@@ -427,6 +433,10 @@ fn pocket3d(
         _ => tool.radius() * 0.5,
     };
     let adaptive = matches!(motion, LevelMotion::Adaptive { .. });
+    let ring_order = match motion {
+        LevelMotion::Rings { order, .. } => order,
+        LevelMotion::Adaptive { .. } => RingOrder::ByDepth,
+    };
     let mut trochoids = 0usize;
     let mut rounded_smaller = 0usize;
     let mut level = |tp: &mut Toolpath, lk: &Linker, region: &[Poly], z: f64, from_z: f64| -> Result<usize> {
@@ -437,7 +447,7 @@ fn pocket3d(
             trochoids += t;
             Ok(r)
         } else {
-            pocket_level(tp, lk, region, z, stepover, direction, true, from_z, ctx.tolerance)
+            pocket_level(tp, lk, region, z, stepover, direction, true, ring_order, from_z, ctx.tolerance)
         }
     };
     let surf = Surface::build(ctx, &vtool)?;
@@ -1489,7 +1499,7 @@ fn horizontal(op: &Operation, ctx: &Context, stepover: f64, direction: Direction
             continue;
         }
         areas += region.iter().filter(|p| polyline::is_ccw(p)).count();
-        pocket_level(&mut tp, &lk, &region, *z, stepover, direction, true, ctx.heights.feed, ctx.tolerance)?;
+        pocket_level(&mut tp, &lk, &region, *z, stepover, direction, true, RingOrder::ByDepth, ctx.heights.feed, ctx.tolerance)?;
         lk.retract(&mut tp)?;
     }
     lk.retract_clearance(&mut tp)?;

@@ -15,7 +15,7 @@ category's panel) and a `type` of `cam.operation.add`.
 | Operation | Also called | SolidCraft | Notes |
 |---|---|---|---|
 | Face | Facing | `face` | raster passes over the stock top; `direction: both` for zigzag |
-| 2D Pocket | Pocket, Pocket Shape | `pocket2d` | contour-parallel rings, islands, finishing pass |
+| 2D Pocket | Pocket, Pocket Shape | `pocket2d` | contour-parallel rings, islands, finishing pass; `ring_order` as in 3D Pocket |
 | 2D Adaptive | Dynamic Mill, iMachining 2D, Adaptive | `adaptive2d` | inside-out rings at the optimal load, trochoids |
 | 2D Contour | Profile, Contour | `contour2d` | outside / inside / on, roughing and finishing passes, tabs |
 | Slot | Slot Mill, Peel Mill | `slot` | centre on the curve; offset passes across a wider slot |
@@ -31,7 +31,7 @@ category's panel) and a `type` of `cam.operation.add`.
 | Operation | Also called | SolidCraft | Notes |
 |---|---|---|---|
 | 3D Adaptive | Adaptive Clearing, Dynamic OptiRough, iMachining 3D | `adaptive3d` | Z-level roughing with adaptive rings and trochoids |
-| 3D Pocket | Pocket Clearing, Offset Roughing, HSR contour | `pocket3d` | Z-level roughing with contour-parallel rings, flat-area levels, rest machining |
+| 3D Pocket | Pocket Clearing, Offset Roughing, HSR contour | `pocket3d` | Z-level roughing with contour-parallel rings, flat-area levels, rest machining; `ring_order: by_depth` clears every part of a level evenly, `by_area` finishes one part of it before the next, with fewer retracts and entries |
 | Parallel | Raster, Linear | `parallel` | passes at an angle following the surface, slope limits |
 | 3D Contour | Waterline, Z-level finishing | `contour3d` | the surface's level contours at each stepdown; `direction: both` finishes one wall before the next, stepping down along it |
 | Steep and Shallow | Hybrid | `steep_shallow` | waterlines on steep areas, parallel on shallow; `steep_direction: both` for wall-by-wall waterlines |

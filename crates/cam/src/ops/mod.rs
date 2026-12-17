@@ -42,6 +42,19 @@ pub enum Direction {
     Both,
 }
 
+/// The order in which the rings of one level are cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RingOrder {
+    /// All rings of one depth (as far in from the edge) before the next depth, over every part
+    /// of the area: the stock gets thinner evenly, with a trip between its parts at each depth.
+    #[default]
+    ByDepth,
+    /// One part of the area from its middle outward (or inward) before the next: the fewest
+    /// retracts and entries, but one side is cleared while the other still stands.
+    ByArea,
+}
+
 /// Which side of a contour the tool runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -84,6 +97,9 @@ pub enum OpKind {
         /// Cut the innermost ring first and work out (true) or the wall first (false).
         #[serde(default = "yes")]
         inside_out: bool,
+        /// Which ring comes next: depth by depth over the whole area, or one part of it at a time.
+        #[serde(default)]
+        ring_order: RingOrder,
         /// A final pass along the wall at the finish feed with this radial stock removed.
         #[serde(default)]
         finishing_stepover: f64,
@@ -214,6 +230,10 @@ pub enum OpKind {
         /// part (false).
         #[serde(default)]
         order_by_depth: bool,
+        /// Which ring of a level comes next: depth by depth over the whole level, or one part of
+        /// it at a time. Either way a level is finished before the one below it.
+        #[serde(default)]
+        ring_order: RingOrder,
     },
     /// Parallel finishing: straight passes at an angle, following the surface.
     Parallel {
@@ -949,16 +969,38 @@ pub fn sample_segment(a: Vec2, b: Vec2, step: f64) -> Vec<Vec2> {
     (0..=n).map(|k| a.lerp(b, k as f64 / n as f64)).collect()
 }
 
-/// Orders loops for machining: by nesting depth descending (innermost first) when `inside_out`,
-/// then nearest-neighbour from the previous end.
-pub fn order_rings(rings: Vec<(usize, Poly)>, inside_out: bool) -> Vec<Poly> {
-    let mut rings = rings;
-    if inside_out {
-        rings.sort_by_key(|r| std::cmp::Reverse(r.0));
-    } else {
-        rings.sort_by_key(|r| r.0);
+/// The point of a closed loop nearest `from`, and how far it is.
+pub fn nearest_on(p: &[Vec2], from: Vec2) -> (f64, Vec2) {
+    let n = p.len();
+    let mut best = (f64::INFINITY, p.first().copied().unwrap_or(from));
+    for i in 0..n {
+        let (a, b) = (p[i], p[(i + 1) % n]);
+        let ab = b - a;
+        let len2 = ab.x * ab.x + ab.y * ab.y;
+        let t = if len2 > 0.0 { (((from.x - a.x) * ab.x + (from.y - a.y) * ab.y) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        let q = a.lerp(b, t);
+        let d = q.dist(from);
+        if d < best.0 {
+            best = (d, q);
+        }
     }
-    rings.into_iter().map(|(_, p)| p).collect()
+    best
+}
+
+/// A closed loop started at `at`, a point on it (added where it falls between two points).
+pub fn start_at(p: &[Vec2], at: Vec2) -> Poly {
+    let n = p.len();
+    if p.iter().any(|q| q.dist(at) < 1e-6) {
+        return start_near(p, at);
+    }
+    let gap = |i: usize| {
+        let (a, b) = (p[i], p[(i + 1) % n]);
+        a.dist(at) + at.dist(b) - a.dist(b)
+    };
+    let Some(i) = (0..n).min_by(|a, b| gap(*a).total_cmp(&gap(*b))) else { return Vec::new() };
+    let mut out = vec![at];
+    out.extend((1..=n).map(|k| p[(i + k) % n]));
+    out
 }
 
 /// Rotates a closed loop so it starts at the point nearest `from`.
