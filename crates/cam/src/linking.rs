@@ -554,7 +554,9 @@ pub struct Guarded {
 /// Checks a roughing toolpath's links and entries against the stock as the moves before them
 /// leave it (`stock`, lowered move by move), so that neither takes more than the `stepdown`:
 /// - a stay-down link at a level's height that would cut through material standing more than
-///   the stepdown above it lifts over that material (plus the lift height, at least 1 mm);
+///   the stepdown above it lifts over that material (plus the lift height, at least 1 mm), or,
+///   where that is no lower than a retract and the retract height clears the stock under the
+///   whole tool, retracts and goes over at the rapid rate;
 /// - a straight entry that would go down through more than the stepdown of uncut material
 ///   ramps instead, back and forth along the start of the pass it enters (at the ramp's angle,
 ///   each lap short enough that it takes no more than the stepdown), from just above that
@@ -605,12 +607,23 @@ pub fn guard_links_and_entries(tp: &mut Toolpath, lk: &Linker, stock: &mut crate
                 continue;
             }
             // Over the material and back down where the link ends.
-            let up = a.z + depth + lift;
-            for p in [Vec3::new(a.x, a.y, up), Vec3::new(m.to.x, m.to.y, up)] {
-                out.push(Move::new(MoveKind::Link, p, f.cutting))?;
+            let top = a.z + depth;
+            let up = top + lift;
+            let retract = if lk.linking.minimum_retract { lk.heights.retract } else { lk.heights.clearance };
+            // The depth leaves out the stock under the tool's outer cells; a rapid across at the
+            // retract height must clear that too.
+            if up >= retract && highest_under(stock, tool, a, m.to) + tol < retract {
+                // A retract is no higher, and clears the material too.
+                lk.retract(&mut out)?;
+                from = Vec3::new(m.to.x, m.to.y, retract);
+                out.rapid(from)?;
+            } else {
+                for p in [Vec3::new(a.x, a.y, up), Vec3::new(m.to.x, m.to.y, up)] {
+                    out.push(Move::new(MoveKind::Link, p, f.cutting))?;
+                }
+                from = Vec3::new(m.to.x, m.to.y, up);
             }
             g.links_lifted += 1;
-            from = Vec3::new(m.to.x, m.to.y, up);
         }
         // Going straight down from `from` to `m.to`.
         let depth = cuts.depth(stock, tool, from, m.to, stepdown);
@@ -678,6 +691,32 @@ pub fn guard_links_and_entries(tp: &mut Toolpath, lk: &Linker, stock: &mut crate
     Ok(g)
 }
 
+/// The highest stock anywhere under the tool, and a cell beyond its edge, as it moves from `a`
+/// to `b` (`NEG_INFINITY` where there is none).
+fn highest_under(stock: &crate::simulate::StockMap, tool: &Tool, a: Vec3, b: Vec3) -> f64 {
+    let m = &stock.map;
+    let (cell, reach) = (m.cell, tool.radius() + m.cell);
+    let n = ((Vec2::new(b.x - a.x, b.y - a.y).len() / (cell * 0.7)).ceil() as usize).clamp(1, 1_000_000);
+    let ri = (reach / cell).ceil() as i64 + 1;
+    let mut top = f64::NEG_INFINITY;
+    for k in 0..=n {
+        let q = a + (b - a) * (k as f64 / n as f64);
+        let ci = ((q.x - m.origin.x) / cell).round() as i64;
+        let cj = ((q.y - m.origin.y) / cell).round() as i64;
+        for j in (cj - ri).max(0)..=(cj + ri).min(m.ny as i64 - 1) {
+            for i in (ci - ri).max(0)..=(ci + ri).min(m.nx as i64 - 1) {
+                let p = m.point(i as usize, j as usize);
+                if Vec2::new(p.x - q.x, p.y - q.y).len() <= reach
+                    && let Some(z) = m.get(i as usize, j as usize).filter(|z| z.is_finite())
+                {
+                    top = top.max(z);
+                }
+            }
+        }
+    }
+    top
+}
+
 /// Cuts not yet swept into the stock, bucketed by where they are: a check sweeps only those
 /// that can reach the stock under the move it checks (lowering the stock is a minimum, so the
 /// order they are swept in does not matter).
@@ -694,14 +733,29 @@ impl Unswept {
         Unswept { segs: Vec::new(), swept: Vec::new(), buckets: Default::default(), size: (r * 4.0).max(1.0), reach: r }
     }
 
-    /// The buckets of the XY box `a`–`b` grown by `grow`.
+    /// The buckets within `grow` of the segment `a`–`b` in XY (and at most a few beside them):
+    /// in each row of buckets, those beside the part of the segment that comes near the row. A
+    /// long diagonal then takes buckets along its length, not all those of its bounding box.
     fn keys(&self, a: Vec3, b: Vec3, grow: f64) -> impl Iterator<Item = (i64, i64)> + use<> {
-        let k = |v: f64| (v / self.size).floor().clamp(-1.0e9, 1.0e9) as i64;
-        let (i0, i1) = (k(a.x.min(b.x) - grow), k(a.x.max(b.x) + grow));
-        let (j0, j1) = (k(a.y.min(b.y) - grow), k(a.y.max(b.y) + grow));
-        // A box spanning more than a few thousand buckets is not split finer than that.
-        let (i1, j1) = (i1.min(i0 + 4096), j1.min(j0 + 4096));
-        (j0..=j1).flat_map(move |j| (i0..=i1).map(move |i| (i, j)))
+        let size = self.size;
+        let k = move |v: f64| (v / size).floor().clamp(-1.0e9, 1.0e9) as i64;
+        let (lo, hi) = if a.y <= b.y { (a, b) } else { (b, a) };
+        let (j0, j1) = (k(lo.y - grow), k(hi.y + grow));
+        // A segment spanning more than a few thousand buckets is not split finer than that.
+        (j0..=j1.min(j0 + 4096)).flat_map(move |j| {
+            let dy = hi.y - lo.y;
+            // Where the segment enters and leaves the row grown by `grow`, as fractions of it.
+            let (t0, t1) = if dy > 1e-9 {
+                let at = |y: f64| ((y - lo.y) / dy).clamp(0.0, 1.0);
+                (at(j as f64 * size - grow), at((j + 1) as f64 * size + grow))
+            } else {
+                (0.0, 1.0)
+            };
+            let x = |t: f64| lo.x + (hi.x - lo.x) * t;
+            // A hair wider, so rounding never leaves out a bucket the segment only touches.
+            let (i0, i1) = (k(x(t0).min(x(t1)) - grow - 1e-9 * size), k(x(t0).max(x(t1)) + grow + 1e-9 * size));
+            (i0..=i1.min(i0 + 4096)).map(move |i| (i, j))
+        })
     }
 
     fn add(&mut self, a: Vec3, b: Vec3) {
@@ -777,4 +831,44 @@ fn entry_track(after: &[Move], start: Vec3, length: f64) -> Vec<Vec2> {
         track.push(p);
     }
     track
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cut_is_bucketed_along_its_length_not_over_its_box() {
+        // A 500 mm diagonal with a 1 mm tool, whose buckets are 2 mm: its box holds 250 × 250 / 2
+        // of them (each way), its length touches a few hundred.
+        let cuts = Unswept::new(0.5);
+        let (a, b) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(353.0, 353.0, 0.0));
+        let n = cuts.keys(a, b, 0.0).count();
+        assert!((177..=600).contains(&n), "{n}");
+        // Every bucket within reach of the segment is there, whichever way it runs.
+        let mut s = 7u64;
+        let mut rnd = |span: f64| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * span
+        };
+        for round in 0..400 {
+            let a = Vec3::new(rnd(60.0), rnd(60.0), 0.0);
+            let b = match round % 4 {
+                0 => Vec3::new(a.x, rnd(60.0), 0.0),
+                1 => Vec3::new(rnd(60.0), a.y, 0.0),
+                2 => a,
+                _ => Vec3::new(rnd(60.0), rnd(60.0), 0.0),
+            };
+            for grow in [0.0, 1.0, 3.7] {
+                let keys: std::collections::HashSet<(i64, i64)> = cuts.keys(a, b, grow).collect();
+                for _ in 0..50 {
+                    let p = a + (b - a) * (rnd(1.0) + 0.5);
+                    let (turn, out) = (rnd(std::f64::consts::TAU), (rnd(1.0) + 0.5) * grow);
+                    let q = Vec2::new(p.x + out * turn.cos(), p.y + out * turn.sin());
+                    let key = ((q.x / cuts.size).floor() as i64, (q.y / cuts.size).floor() as i64);
+                    assert!(keys.contains(&key), "{a:?} to {b:?}, {grow} around: no {key:?}");
+                }
+            }
+        }
+    }
 }

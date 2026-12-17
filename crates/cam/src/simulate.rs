@@ -703,9 +703,10 @@ pub fn simulate(
 }
 
 /// How many moves bring the shank (above the flutes) or the holder (above the tool's overall
-/// length, when its diameter is set) into the model: (shank, holder). A tilted move is checked
-/// where it ends, as a 5-axis program's moves are short. A move along z is checked every
-/// millimetre along it, and may touch a face by `tol`.
+/// length, when its diameter is set) into the model: (shank, holder). A move along z is checked
+/// every millimetre along it, and may touch a face by `tol`. So is a move with the tool held at
+/// one tilt, besides its end, which may not touch. A move that turns the tool is checked where
+/// it ends only: how the tip gets there depends on the machine, and such moves are short.
 fn body_collisions(mesh: Option<&DropMesh>, tool: &Tool, tp: &Toolpath, start: Option<Vec3>, tol: f64) -> (usize, usize) {
     let Some(mesh) = mesh.filter(|m| !m.is_empty()) else { return (0, 0) };
     if !(tool.overall_length > tool.flute_length && tool.flute_length > 0.0) {
@@ -714,36 +715,38 @@ fn body_collisions(mesh: Option<&DropMesh>, tool: &Tool, tp: &Toolpath, start: O
     let z = Vec3::new(0.0, 0.0, 1.0);
     let shank_r = tool.radius_at(tool.flute_length + 0.01);
     let holder_r = tool.holder_diameter * 0.5;
-    let mut spans: Vec<(Vec3, &crate::toolpath::Move)> = Vec::with_capacity(tp.moves.len());
+    // Each move with where it starts, and whether the tool keeps its axis along it.
+    let mut spans: Vec<(Vec3, bool, &crate::toolpath::Move)> = Vec::with_capacity(tp.moves.len());
     let mut prev = start;
+    let mut axis: Option<Vec3> = None;
     for m in &tp.moves {
         if let Some(p) = prev {
-            spans.push((p, m));
+            spans.push((p, axis.is_some_and(|a| (m.axis - a).len() < 1e-6), m));
         }
         prev = Some(m.to);
+        axis = Some(m.axis);
     }
-    let hits = crate::par::map(&spans, |(from, m)| {
+    let hits = crate::par::map(&spans, |(from, steady, m)| {
         let tilted = (m.axis - z).len() >= 1e-6;
-        let (points, gap) = if tilted {
-            (vec![m.to], 0.0)
-        } else {
-            let n = ((m.to - *from).len() / 1.0).ceil().clamp(1.0, 10_000.0) as usize;
-            ((1..=n).map(|k| from.lerp(m.to, k as f64 / n as f64)).collect(), -tol)
-        };
+        let n = if tilted && !steady { 1 } else { (m.to - *from).len().ceil().clamp(1.0, 10_000.0) as usize };
+        // Each point with how near the model counts: along the move it may touch by `tol`, as a
+        // chord of a curve does; where a tilted move ends it may not.
+        let points: Vec<(Vec3, f64)> =
+            (1..=n).map(|k| if k == n { (m.to, if tilted { 0.0 } else { -tol }) } else { (from.lerp(m.to, k as f64 / n as f64), -tol) }).collect();
         // A shank no wider than the flutes is beside the part wherever they finish a wall, and
         // in it by as much as they are where a pass cuts a corner within its tolerance: that
         // is the flutes' doing, not the shank's. The shank counts where it is in the part and
         // the top of the flutes is not, or where it is in by more than half a millimetre.
         let flute_r = tool.radius_at(tool.flute_length);
         let shank = shank_r > 0.0
-            && points.iter().any(|p| {
-                mesh.cylinder_hits(*p, m.axis, shank_r, tool.flute_length, tool.overall_length, gap)
+            && points.iter().any(|&(p, gap)| {
+                mesh.cylinder_hits(p, m.axis, shank_r, tool.flute_length, tool.overall_length, gap)
                     && (tilted
-                        || mesh.cylinder_hits(*p, m.axis, shank_r, tool.flute_length, tool.overall_length, gap - 0.5)
-                        || !mesh.cylinder_hits(*p, m.axis, flute_r, (tool.flute_length - shank_r).max(0.0), tool.flute_length, gap))
+                        || mesh.cylinder_hits(p, m.axis, shank_r, tool.flute_length, tool.overall_length, gap - 0.5)
+                        || !mesh.cylinder_hits(p, m.axis, flute_r, (tool.flute_length - shank_r).max(0.0), tool.flute_length, gap))
             });
-        let holder =
-            holder_r > 0.0 && points.iter().any(|p| mesh.cylinder_hits(*p, m.axis, holder_r, tool.overall_length, tool.overall_length + 50.0, gap));
+        let holder = holder_r > 0.0
+            && points.iter().any(|&(p, gap)| mesh.cylinder_hits(p, m.axis, holder_r, tool.overall_length, tool.overall_length + 50.0, gap));
         (shank, holder)
     });
     (hits.iter().filter(|h| h.0).count(), hits.iter().filter(|h| h.1).count())
