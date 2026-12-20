@@ -537,19 +537,29 @@ impl Joined {
     /// `edges` cut where they cross or meet part way along, as pieces between two points that
     /// cross no other piece, each once whichever way it ran.
     fn pieces(&mut self, edges: &[(u32, u32)]) -> Option<Vec<(u32, u32)>> {
+        let pieces: std::collections::BTreeSet<(u32, u32)> =
+            self.pieces_of_each(edges)?.into_iter().flatten().map(|(a, b)| (a.min(b), a.max(b))).collect();
+        Some(pieces.into_iter().collect())
+    }
+
+    /// The same pieces edge by edge: for every one of `edges`, its pieces in order, each
+    /// running the way the edge ran.
+    fn pieces_of_each(&mut self, edges: &[(u32, u32)]) -> Option<Vec<Vec<(u32, u32)>>> {
         let cuts = self.cuts(edges)?;
-        let mut pieces: std::collections::BTreeSet<(u32, u32)> = std::collections::BTreeSet::new();
+        let mut all = Vec::with_capacity(edges.len());
         for ((a, b), mut at) in edges.iter().copied().zip(cuts) {
             at.sort_by(|x, y| x.0.total_cmp(&y.0));
+            let mut pieces = Vec::with_capacity(at.len() + 1);
             let mut from = a;
             for to in at.into_iter().map(|c| c.1).chain([b]) {
                 if to != from {
-                    pieces.insert((from.min(to), from.max(to)));
+                    pieces.push((from, to));
                     from = to;
                 }
             }
+            all.push(pieces);
         }
-        Some(pieces.into_iter().collect())
+        Some(all)
     }
 
     /// For every edge, where the others cut it: at their ends that lie on it, and where two
@@ -925,9 +935,110 @@ pub fn clip_convex(subject: &[Vec2], clip: &[Vec2]) -> Poly {
     out
 }
 
+/// `a` with `b` taken away, both regions given by their loops. Worked out on the loops' own
+/// edges ([`subtract_traced`]), so what is left of `a` keeps its edges as they were and gets
+/// those of `b` where `b` took a bite; only for loops that cannot be followed is it sampled on
+/// a grid ([`subtract_on_grid`]).
+pub fn subtract(a: &[Poly], b: &[Poly], tol: f64) -> Result<Vec<Poly>> {
+    match subtract_traced(a, b, join_of(tol)) {
+        Some(left) => Ok(left),
+        None => subtract_on_grid(a, b, tol),
+    }
+}
+
+/// `a` with `b` taken away, from their edges: all of them cut where they cross or meet, then
+/// kept are the pieces of `a`'s edge that lie outside `b` and the pieces of `b`'s edge that lie
+/// inside `a` (those turned round, so what is left lies to the left of every piece), and the
+/// kept pieces followed end to end into loops. Where the two run along the same line, the piece
+/// stays when they lie on opposite sides of it. `None` when the pieces do not close into loops,
+/// or there are too many.
+fn subtract_traced(a: &[Poly], b: &[Poly], join: f64) -> Option<Vec<Poly>> {
+    let (a, b) = (polyline::normalize_set(a), polyline::normalize_set(b));
+    if a.is_empty() || b.is_empty() {
+        return Some(a);
+    }
+    let mut points = Joined::new(join);
+    let mut edges: Vec<(u32, u32)> = Vec::new();
+    let mut of_a = 0;
+    for (k, set) in [&a, &b].into_iter().enumerate() {
+        for l in set {
+            let ids: Vec<u32> = l.iter().map(|p| points.id(*p)).collect();
+            for (i, v) in ids.iter().enumerate() {
+                let w = ids[(i + 1) % ids.len()];
+                if *v != w {
+                    edges.push((*v, w));
+                }
+            }
+        }
+        if k == 0 {
+            of_a = edges.len();
+        }
+    }
+    let count = a.iter().chain(&b).map(Vec::len).sum::<usize>();
+    if edges.len() > MAX_OUTLINE_EDGES {
+        return None;
+    }
+    let each = points.pieces_of_each(&edges)?;
+    if each.iter().map(Vec::len).sum::<usize>().saturating_mul(count) > MAX_OUTLINE_PAIRS.saturating_mul(10) {
+        return None;
+    }
+    let set_of = |from: &[Vec<(u32, u32)>]| -> std::collections::BTreeSet<(u32, u32)> { from.iter().flatten().copied().collect() };
+    let (pa, pb) = (set_of(&each[..of_a]), set_of(&each[of_a..]));
+    let middle = |v: u32, w: u32| points.at[v as usize].lerp(points.at[w as usize], 0.5);
+    // What is left lies to the left of every piece kept.
+    let mut kept: Vec<(u32, u32)> = Vec::new();
+    for &(v, w) in &pa {
+        let stays = if pb.contains(&(v, w)) { false } else { pb.contains(&(w, v)) || !polyline::set_contains(&b, middle(v, w)) };
+        if stays {
+            kept.push((v, w));
+        }
+    }
+    for &(v, w) in &pb {
+        if !pa.contains(&(v, w)) && !pa.contains(&(w, v)) && polyline::set_contains(&a, middle(v, w)) {
+            kept.push((w, v));
+        }
+    }
+    let mut out: Vec<Vec<usize>> = vec![Vec::new(); points.at.len()];
+    for (k, (v, _)) in kept.iter().enumerate() {
+        out[*v as usize].push(k);
+    }
+    let mut used = vec![false; kept.len()];
+    let mut loops: Vec<Poly> = Vec::new();
+    for first in 0..kept.len() {
+        if used[first] {
+            continue;
+        }
+        let start = kept[first].0;
+        let mut ring: Vec<u32> = Vec::new();
+        let mut k = first;
+        loop {
+            used[k] = true;
+            let (v, w) = kept[k];
+            ring.push(v);
+            if w == start {
+                break;
+            }
+            // Onward by the sharpest turn to the left, which keeps two loops that touch at a
+            // point two loops.
+            let dir = points.at[w as usize] - points.at[v as usize];
+            let turn = |n: &usize| {
+                let d = points.at[kept[*n].1 as usize] - points.at[w as usize];
+                dir.cross(d).atan2(dir.dot(d))
+            };
+            k = out[w as usize].iter().copied().filter(|n| !used[*n]).max_by(|x, y| turn(x).total_cmp(&turn(y)))?;
+        }
+        if ring.len() >= 3 {
+            loops.push(ring.iter().map(|v| points.at[*v as usize]).collect());
+        }
+    }
+    let left = polyline::normalize_set(&loops);
+    // Taking away leaves no more than there was.
+    (polyline::set_area(&left) <= polyline::set_area(&a) + join * count as f64).then_some(left)
+}
+
 /// `a` with `b` taken away, sampled on a grid finer than the tolerance allows (at most about
 /// four million cells): each row's spans are exact, the outline between rows is interpolated.
-pub fn subtract(a: &[Poly], b: &[Poly], tol: f64) -> Result<Vec<Poly>> {
+fn subtract_on_grid(a: &[Poly], b: &[Poly], tol: f64) -> Result<Vec<Poly>> {
     let ba = polyline::bounds_of(a);
     if ba.is_empty() {
         return Ok(Vec::new());

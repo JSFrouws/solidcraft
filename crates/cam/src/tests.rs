@@ -506,6 +506,56 @@ fn the_outline_of_the_rest_stock_follows_a_wall_of_the_part() {
 }
 
 #[test]
+fn a_boundary_less_a_keep_out_keeps_its_own_edges() {
+    // A kite with a bite taken by a clamp's keep-out that lies across one of its edges at an
+    // angle. Sampled on a grid, every edge of what was left ran in steps, the kite's too.
+    let kite = vec![Vec2::new(0.0, 20.0), Vec2::new(170.0, 0.0), Vec2::new(300.0, 45.0), Vec2::new(120.0, 70.0)];
+    let turned = |x: f64, y: f64| Vec2::new(150.0 + x * 0.8 - y * 0.6, 8.0 + x * 0.6 + y * 0.8);
+    let clamp = vec![turned(-20.0, -15.0), turned(20.0, -15.0), turned(20.0, 15.0), turned(-20.0, 15.0)];
+    let left = crate::boundary::subtract(std::slice::from_ref(&kite), std::slice::from_ref(&clamp), 0.003).unwrap();
+    assert_eq!(left.len(), 1);
+    let bite = polyline::signed_area(&crate::boundary::clip_convex(&clamp, &kite)).abs();
+    assert!(bite > 100.0, "{bite}");
+    assert!(close(polyline::set_area(&left), polyline::signed_area(&kite).abs() - bite, 1e-6), "{}", polyline::set_area(&left));
+    let edges = [kite.clone(), clamp.clone()];
+    let off = left[0].iter().map(|p| polyline::distance_to_set(&edges, *p)).fold(0.0, f64::max);
+    assert!(off < 1e-9, "a point of what is left is {off:e} mm off the edges it came from");
+    assert_eq!(left[0].len(), 9, "{:?}", left[0]);
+
+    // A keep-out wholly inside leaves a hole; one that lies wholly outside leaves all as it was.
+    let plate = rect(Vec2::new(0.0, 0.0), Vec2::new(3000.0, 100.0));
+    let holed = crate::boundary::subtract(std::slice::from_ref(&plate), &[rect(Vec2::new(1000.3, 40.2), Vec2::new(1000.9, 41.0))], 0.003).unwrap();
+    assert_eq!(holed.len(), 2);
+    assert!(close(polyline::set_area(&holed), 3000.0 * 100.0 - 0.6 * 0.8, 1e-6), "{}", polyline::set_area(&holed));
+    let same = crate::boundary::subtract(std::slice::from_ref(&kite), &[rect(Vec2::new(400.0, 0.0), Vec2::new(420.0, 20.0))], 0.003).unwrap();
+    assert_eq!(same, vec![kite.clone()]);
+
+    // A keep-out that ends on the boundary's own edge, and one that takes the middle out of a
+    // bar: the edges they share are no edge of what is left, and two pieces are two loops.
+    let bar = rect(Vec2::new(0.0, 0.0), Vec2::new(40.0, 20.0));
+    let end = crate::boundary::subtract(std::slice::from_ref(&bar), &[rect(Vec2::new(30.0, 0.0), Vec2::new(50.0, 20.0))], 0.003).unwrap();
+    assert_eq!(end.len(), 1);
+    assert_eq!(end[0].len(), 4, "{:?}", end[0]);
+    assert!(close(polyline::set_area(&end), 30.0 * 20.0, 1e-9), "{}", polyline::set_area(&end));
+    let halves = crate::boundary::subtract(std::slice::from_ref(&bar), &[rect(Vec2::new(15.0, -5.0), Vec2::new(25.0, 25.0))], 0.003).unwrap();
+    assert_eq!(halves.len(), 2);
+    assert!(close(polyline::set_area(&halves), 30.0 * 20.0, 1e-9), "{}", polyline::set_area(&halves));
+
+    // The fin on the three-metre bar is still there once a clamp elsewhere is kept clear of.
+    let mut finned = rect(Vec2::new(0.0, 0.0), Vec2::new(3000.0, 40.0));
+    finned.splice(3..3, [Vec2::new(700.6, 40.0), Vec2::new(700.6, 40.8), Vec2::new(700.0, 40.8), Vec2::new(700.0, 40.0)]);
+    let clamp = polyline::circle(Vec2::new(2000.0, 40.0), 25.0, 0.003);
+    let clear = crate::boundary::subtract(std::slice::from_ref(&finned), std::slice::from_ref(&clamp), 0.003).unwrap();
+    assert_eq!(clear.len(), 1);
+    for corner in [Vec2::new(700.0, 40.8), Vec2::new(700.6, 40.8)] {
+        assert!(clear[0].iter().any(|p| p.dist(corner) < 1e-9), "the fin's corner {corner:?} is gone");
+    }
+    // (Half the clamp's circle, which is drawn with chords a hair inside it.)
+    let bite = std::f64::consts::PI * 25.0 * 25.0 / 2.0;
+    assert!(close(polyline::set_area(&clear), 3000.0 * 40.0 + 0.48 - bite, 0.3), "{}", polyline::set_area(&clear));
+}
+
+#[test]
 fn island_merges_into_wall_when_offset_closes_the_gap() {
     let outer = rect(Vec2::new(0.0, 0.0), Vec2::new(40.0, 40.0));
     let island: Vec<Vec2> = rect(Vec2::new(16.0, 16.0), Vec2::new(24.0, 24.0)).into_iter().rev().collect();

@@ -96,7 +96,9 @@ is in it, and a straight edge at any angle is a straight line. (Only for a mesh 
 cannot follow is the outline read on a grid, whose cells are the part's diagonal over 1200; a
 feature narrower than a cell may then be missed.) The outline between two heights
 (`within_heights`) is traced the same way. The rest material is known on the simulation's grid
-and no finer, but where it ends against the part its outline follows the part's wall.
+and no finer, but where it ends against the part its outline follows the part's wall. Keeping
+clear of a fixture takes its keep-out away from the boundary on the edges of the two, so the
+rest of the boundary stays as it was.
 
 The area is then clipped to the stock (grown by the tool radius) and, when the setup has
 fixtures, the fixtures' outlines (grown by the tool radius and the clearance) are taken out.
