@@ -1874,11 +1874,11 @@ fn resolve_geometry(
         Geometry::Stock => {}
         Geometry::Silhouette { within_heights } => {
             let Some(m) = model else { return Err(bad(cmd, "silhouette geometry needs model bodies in the setup")) };
-            g.loops = if *within_heights {
-                cam::boundary::section(m, band.0, band.1, tol).map_err(|e| engine_err(cmd, e))?
-            } else {
-                cam::boundary::silhouette(m, tol).map_err(|e| engine_err(cmd, e))?
-            };
+            let outline = cam::boundary::outline(m, within_heights.then_some(band), tol).map_err(|e| engine_err(cmd, e))?;
+            if let Some(issue) = outline.issue("the part") {
+                notice.issue(issue);
+            }
+            g.loops = outline.loops;
         }
         Geometry::Loops { loops } => {
             g.loops = cam::polyline::normalize_set(loops);

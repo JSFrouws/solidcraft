@@ -285,6 +285,32 @@ fn the_outline_keeps_a_fin_under_a_millimetre_wide_wherever_it_sits_on_a_three_m
 }
 
 #[test]
+fn a_coarse_tolerance_still_gets_the_outline_of_the_mesh_itself() {
+    // The same fin and kite with a roughing tolerance. The outline read on a grid, which the
+    // traced one is checked against, was then only as near the edge as the tolerance, the check
+    // stayed as strict, and every part got the grid's outline: the fin gone, and the kite's
+    // sides in steps. (The bar lies at an angle: along an axis the grid is near by luck.)
+    let turned = |x0: f64, y0: f64, x1: f64, y1: f64, top: f64| {
+        let at = |x: f64, y: f64| Vec2::new(x * 0.96 - y * 0.28, x * 0.28 + y * 0.96);
+        upright(&[at(x0, y0), at(x1, y0), at(x1, y1), at(x0, y1)], 0.0, top)
+    };
+    let kite = vec![Vec2::new(0.0, 20.0), Vec2::new(170.0, 0.0), Vec2::new(300.0, 45.0), Vec2::new(120.0, 70.0)];
+    for tol in [0.05, 0.1, 0.2] {
+        for k in 0..6 {
+            let x = 700.0 + k as f64 * 0.37;
+            let parts = vec![turned(0.0, 0.0, 3000.0, 40.0, 20.0), turned(x, 40.0, x + 0.6, 40.8, 12.0)];
+            let outline = crate::boundary::silhouette(&DropMesh::new(&together(parts)), tol).unwrap();
+            let area = polyline::set_area(&outline);
+            assert!(close(area, 3000.0 * 40.0 + 0.6 * 0.8, 0.02), "tolerance {tol}, fin at {x}: outline of {area:.3} mm²");
+        }
+        let outline = crate::boundary::silhouette(&DropMesh::new(&upright(&kite, 0.0, 10.0)), tol).unwrap();
+        assert_eq!(outline.len(), 1);
+        assert_eq!(outline[0].len(), 4, "tolerance {tol}: the kite has {} corners", outline[0].len());
+        assert!(close(polyline::set_area(&outline), polyline::signed_area(&kite).abs(), 0.01), "tolerance {tol}: {}", polyline::set_area(&outline));
+    }
+}
+
+#[test]
 fn the_outline_follows_a_wavy_side_of_a_long_part() {
     // A 1.2 m part whose side waves 1 mm in and out every 4 mm. Read on a grid (1 mm coarse at
     // this size) the outline cut straight across the waves between one sample and the next.
@@ -478,6 +504,72 @@ fn the_outline_at_a_height_follows_the_part_there_not_the_steps_of_a_grid() {
     assert!(off < 0.03, "a point of the ball's outline is {off:.3} mm off its circle");
 }
 
+/// A disc of 200 mm and, a metre and a half off, a cap over the height band 8 to 12 mm beside a
+/// foot under it, which between them leave a gap `gap` wide at its middle and 10 mm long, closed
+/// at both ends: material above the band on one side, below it on the other, none in it.
+fn a_cap_beside_a_foot(gap: f64) -> Vec<Mesh> {
+    let foot = |section: [Vec2; 4]| upright(&section, 0.0, 5.0);
+    vec![
+        upright(&(0..300).map(|i| Vec2::from_angle(i as f64 * std::f64::consts::TAU / 300.0) * 100.0).collect::<Vec<_>>(), 0.0, 20.0),
+        box_mesh(Vec3::new(1480.0, 0.0, 15.0), Vec3::new(1500.0, 10.0, 20.0)),
+        foot([Vec2::new(1500.0, 0.0), Vec2::new(1510.0, 0.0), Vec2::new(1510.0, 5.0), Vec2::new(1500.0 + gap, 5.0)]),
+        foot([Vec2::new(1500.0 + gap, 5.0), Vec2::new(1510.0, 5.0), Vec2::new(1510.0, 10.0), Vec2::new(1500.0, 10.0)]),
+    ]
+}
+
+#[test]
+fn an_outline_round_nothing_is_left_out_and_a_real_one_as_small_is_kept() {
+    // The gap's two sides pass within the join distance of both regions, so they were walked
+    // round as a loop of their own, 10 mm long with nothing in it: 3 edges of some 300, under
+    // the one in fifty that may be wrong. A fin and a rib as narrow as the gap, both real and
+    // both far too small for the grid (1.4 mm coarse here), stay.
+    let mut parts = a_cap_beside_a_foot(0.01);
+    parts.push(box_mesh(Vec3::new(700.3, 0.0, 0.0), Vec3::new(700.9, 0.8, 20.0)));
+    parts.push(box_mesh(Vec3::new(800.3, 0.0, 0.0), Vec3::new(800.312, 10.0, 20.0)));
+    let outline = crate::boundary::section(&DropMesh::new(&together(parts)), 8.0, 12.0, 0.003).unwrap();
+    let at = |x: f64| outline.iter().filter(|l| polyline::bounds(l).inflated(0.1).contains(Vec2::new(x, 0.4))).count();
+    assert_eq!(at(1500.0), 0, "a loop round the gap, where the part is not");
+    assert_eq!((at(0.0), at(700.6), at(800.306)), (1, 1, 1), "the disc, the fin and the rib");
+    assert_eq!(outline.len(), 3);
+}
+
+#[test]
+fn an_outline_read_on_a_grid_says_so() {
+    use crate::boundary::{Containment, Plan, Source, outline, region};
+    // Two blocks a hair apart: beside the edges that face each other the part is on both sides,
+    // so the traced outline is not trusted.
+    let blocks = [(0.0, 40.0), (40.01, 80.0)].map(|(x0, x1)| box_mesh(Vec3::new(x0, 0.0, 0.0), Vec3::new(x1, 40.0, 10.0)));
+    let near = DropMesh::new(&together(blocks.to_vec()));
+    let tool = flat(6.0);
+    let notice_of = |part: &DropMesh, fixtures: Option<&DropMesh>, tol: f64| {
+        let mut ctx = ctx_3d(&tool, part, heights(12.0, 0.0));
+        ctx.tolerance = tol;
+        ctx.fixtures = fixtures;
+        ctx.boundary = Plan { fixtures_as_solids: false, ..Plan::fixed(Source::Part, Containment::Center) };
+        let mut n = crate::notice::Notice::default();
+        region(&ctx).unwrap().1.add_to(&mut n);
+        n.issues.into_iter().filter(|i| i.code == "outline_grid").map(|i| i.message).collect::<Vec<_>>()
+    };
+    let said = notice_of(&near, None, 0.003);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("the outline of the part was read on a grid of 0.0"), "{}", said[0]);
+    // The same of the fixtures; and nothing of a part whose edges are followed, however coarse
+    // the tolerance.
+    let alone = DropMesh::new(&box_mesh(Vec3::new(-20.0, 0.0, 0.0), Vec3::new(20.0, 40.0, 10.0)));
+    let said = notice_of(&alone, Some(&near), 0.003);
+    assert!(said.len() == 1 && said[0].starts_with("the outline of the fixtures"), "{said:?}");
+    for tol in [0.003, 0.05, 0.1, 0.2] {
+        assert!(notice_of(&alone, None, tol).is_empty(), "tolerance {tol}");
+    }
+    // A loop that runs round a real block and then round the gap beside it is neither kept, with
+    // the gap, nor left out, with the block.
+    let mut parts = a_cap_beside_a_foot(0.01);
+    parts.push(box_mesh(Vec3::new(1500.0, 10.0, 0.0), Vec3::new(1520.0, 30.0, 20.0)));
+    let mixed = outline(&DropMesh::new(&together(parts)), Some((8.0, 12.0)), 0.003).unwrap();
+    assert!(mixed.grid.is_some_and(|cell| cell > 1.0), "{:?}", mixed.grid);
+    assert_eq!(mixed.loops.len(), 2, "the disc and the block");
+}
+
 #[test]
 fn the_outline_of_the_rest_stock_follows_a_wall_of_the_part() {
     // Stock left 10 mm high over a 60 mm square, known on a grid of 0.5 mm, round a kite-shaped
@@ -506,13 +598,32 @@ fn the_outline_of_the_rest_stock_follows_a_wall_of_the_part() {
 }
 
 #[test]
+fn the_outline_of_the_rest_stock_is_as_fine_as_a_round_wall() {
+    // The same stock round a round boss of 30 mm: the outline was put on the wall and then
+    // thinned out to half a cell of the grid, which took it 0.08 mm off again.
+    let ring = polyline::circle(Vec2::new(30.0, 30.0), 15.0, 0.0005);
+    let mut bounds = solidcraft_geom::Aabb2::default();
+    bounds.add(Vec2::new(-5.0, -5.0));
+    bounds.add(Vec2::new(65.0, 65.0));
+    let rest = HeightMap::from_fn(bounds, 0.5, |p| if p.x.min(p.y) > 0.1 && p.x.max(p.y) < 59.9 { 10.0 } else { -20.0 }).unwrap();
+    let part = DropMesh::new(&together(vec![box_mesh(Vec3::new(-5.0, -5.0, -3.0), Vec3::new(65.0, 65.0, 0.0)), upright(&ring, 0.0, 10.0)]));
+    let outline = crate::boundary::rest_outline(&rest, &part, 0.003).unwrap();
+    assert_eq!(outline.len(), 2, "{} loops", outline.len());
+    let hole = outline.iter().find(|l| polyline::signed_area(l) < 0.0).unwrap();
+    let off = ring.iter().map(|p| polyline::distance_to_set(std::slice::from_ref(hole), *p)).fold(0.0, f64::max);
+    assert!(off < 0.01, "the outline passes {off:.3} mm from the boss's wall");
+    // No more points than one for every place the wall crosses a line of the grid.
+    assert!(hole.len() < 250, "{} points", hole.len());
+}
+
+#[test]
 fn a_boundary_less_a_keep_out_keeps_its_own_edges() {
     // A kite with a bite taken by a clamp's keep-out that lies across one of its edges at an
     // angle. Sampled on a grid, every edge of what was left ran in steps, the kite's too.
     let kite = vec![Vec2::new(0.0, 20.0), Vec2::new(170.0, 0.0), Vec2::new(300.0, 45.0), Vec2::new(120.0, 70.0)];
     let turned = |x: f64, y: f64| Vec2::new(150.0 + x * 0.8 - y * 0.6, 8.0 + x * 0.6 + y * 0.8);
     let clamp = vec![turned(-20.0, -15.0), turned(20.0, -15.0), turned(20.0, 15.0), turned(-20.0, 15.0)];
-    let left = crate::boundary::subtract(std::slice::from_ref(&kite), std::slice::from_ref(&clamp), 0.003).unwrap();
+    let left = crate::boundary::subtract(std::slice::from_ref(&kite), std::slice::from_ref(&clamp), 0.003).unwrap().loops;
     assert_eq!(left.len(), 1);
     let bite = polyline::signed_area(&crate::boundary::clip_convex(&clamp, &kite)).abs();
     assert!(bite > 100.0, "{bite}");
@@ -524,20 +635,21 @@ fn a_boundary_less_a_keep_out_keeps_its_own_edges() {
 
     // A keep-out wholly inside leaves a hole; one that lies wholly outside leaves all as it was.
     let plate = rect(Vec2::new(0.0, 0.0), Vec2::new(3000.0, 100.0));
-    let holed = crate::boundary::subtract(std::slice::from_ref(&plate), &[rect(Vec2::new(1000.3, 40.2), Vec2::new(1000.9, 41.0))], 0.003).unwrap();
+    let holed =
+        crate::boundary::subtract(std::slice::from_ref(&plate), &[rect(Vec2::new(1000.3, 40.2), Vec2::new(1000.9, 41.0))], 0.003).unwrap().loops;
     assert_eq!(holed.len(), 2);
     assert!(close(polyline::set_area(&holed), 3000.0 * 100.0 - 0.6 * 0.8, 1e-6), "{}", polyline::set_area(&holed));
-    let same = crate::boundary::subtract(std::slice::from_ref(&kite), &[rect(Vec2::new(400.0, 0.0), Vec2::new(420.0, 20.0))], 0.003).unwrap();
+    let same = crate::boundary::subtract(std::slice::from_ref(&kite), &[rect(Vec2::new(400.0, 0.0), Vec2::new(420.0, 20.0))], 0.003).unwrap().loops;
     assert_eq!(same, vec![kite.clone()]);
 
     // A keep-out that ends on the boundary's own edge, and one that takes the middle out of a
     // bar: the edges they share are no edge of what is left, and two pieces are two loops.
     let bar = rect(Vec2::new(0.0, 0.0), Vec2::new(40.0, 20.0));
-    let end = crate::boundary::subtract(std::slice::from_ref(&bar), &[rect(Vec2::new(30.0, 0.0), Vec2::new(50.0, 20.0))], 0.003).unwrap();
+    let end = crate::boundary::subtract(std::slice::from_ref(&bar), &[rect(Vec2::new(30.0, 0.0), Vec2::new(50.0, 20.0))], 0.003).unwrap().loops;
     assert_eq!(end.len(), 1);
     assert_eq!(end[0].len(), 4, "{:?}", end[0]);
     assert!(close(polyline::set_area(&end), 30.0 * 20.0, 1e-9), "{}", polyline::set_area(&end));
-    let halves = crate::boundary::subtract(std::slice::from_ref(&bar), &[rect(Vec2::new(15.0, -5.0), Vec2::new(25.0, 25.0))], 0.003).unwrap();
+    let halves = crate::boundary::subtract(std::slice::from_ref(&bar), &[rect(Vec2::new(15.0, -5.0), Vec2::new(25.0, 25.0))], 0.003).unwrap().loops;
     assert_eq!(halves.len(), 2);
     assert!(close(polyline::set_area(&halves), 30.0 * 20.0, 1e-9), "{}", polyline::set_area(&halves));
 
@@ -545,7 +657,7 @@ fn a_boundary_less_a_keep_out_keeps_its_own_edges() {
     let mut finned = rect(Vec2::new(0.0, 0.0), Vec2::new(3000.0, 40.0));
     finned.splice(3..3, [Vec2::new(700.6, 40.0), Vec2::new(700.6, 40.8), Vec2::new(700.0, 40.8), Vec2::new(700.0, 40.0)]);
     let clamp = polyline::circle(Vec2::new(2000.0, 40.0), 25.0, 0.003);
-    let clear = crate::boundary::subtract(std::slice::from_ref(&finned), std::slice::from_ref(&clamp), 0.003).unwrap();
+    let clear = crate::boundary::subtract(std::slice::from_ref(&finned), std::slice::from_ref(&clamp), 0.003).unwrap().loops;
     assert_eq!(clear.len(), 1);
     for corner in [Vec2::new(700.0, 40.8), Vec2::new(700.6, 40.8)] {
         assert!(clear[0].iter().any(|p| p.dist(corner) < 1e-9), "the fin's corner {corner:?} is gone");

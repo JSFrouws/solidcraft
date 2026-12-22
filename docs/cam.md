@@ -397,6 +397,8 @@ lists them.
 
 ## Notice codes
 
+`outline_grid` (warning: an outline could not be followed along its own edges and was read on a
+grid, whose cells the message gives; see [cam-boundaries.md](cam-boundaries.md)),
 `no_toolpath`, `tool_too_large`, `tool_too_short`, `below_bottom`, `tilt_limit`,
 `shank_collision`, `holder_collision`, `fixture_collision`, `rapid_collision`, `gouge`, `gouge_move`,
 `unknown_parameter` (with the nearest valid name), `machine_axes` (the machine has fewer axes

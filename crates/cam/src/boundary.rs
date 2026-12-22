@@ -239,6 +239,8 @@ pub struct Report {
     pub clipped_to_stock: bool,
     pub fixtures_avoided: bool,
     pub why: String,
+    /// Outlines the boundary is built from that had to be read on a grid ([`Outline::issue`]).
+    pub on_grid: Vec<crate::notice::Issue>,
 }
 
 /// A context's boundary, worked out once.
@@ -276,6 +278,9 @@ impl Report {
             text.push_str("; kept clear of the fixtures");
         }
         notice.issue(crate::notice::Issue::info("boundary", text));
+        for issue in &self.on_grid {
+            notice.issue(issue.clone());
+        }
     }
 }
 
@@ -284,11 +289,16 @@ pub fn region(ctx: &Context) -> Result<(Vec<Poly>, Report)> {
     let plan = &ctx.boundary;
     let r = ctx.tool.radius();
     let tol = ctx.tolerance;
+    let mut on_grid: Vec<crate::notice::Issue> = Vec::new();
+    let mut loops_of = |outline: Outline, of: &str| {
+        on_grid.extend(outline.issue(of));
+        outline.loops
+    };
     let base: Vec<Poly> = match plan.source {
         Source::Stock | Source::Auto => ctx.stock_outline(),
         Source::Selection => ctx.geometry.loops.clone(),
         Source::Part => match ctx.model {
-            Some(m) => silhouette(m, tol)?,
+            Some(m) => loops_of(outline(m, None, tol)?, "the part"),
             None => ctx.stock_outline(),
         },
         Source::BoundingBox => {
@@ -337,9 +347,9 @@ pub fn region(ctx: &Context) -> Result<(Vec<Poly>, Report)> {
         && !plan.fixtures_as_solids
         && let Some(fx) = ctx.fixtures
     {
-        let keep_out = offset::offset_set(&silhouette(fx, tol)?, r + plan.fixture_clearance, tol)?;
+        let keep_out = offset::offset_set(&loops_of(outline(fx, None, tol)?, "the fixtures"), r + plan.fixture_clearance, tol)?;
         if !keep_out.is_empty() {
-            out = subtract(&out, &keep_out, tol)?;
+            out = loops_of(subtract(&out, &keep_out, tol)?, "the boundary less the fixtures");
         }
     }
     if out.is_empty() {
@@ -354,49 +364,73 @@ pub fn region(ctx: &Context) -> Result<(Vec<Poly>, Report)> {
         clipped_to_stock: clipped,
         fixtures_avoided: avoided,
         why: plan.why.clone(),
+        on_grid,
     };
     Ok((out, report))
 }
 
-/// The outline of `mesh` seen along z: the outer loops of where it stands, holes through it
-/// left out (a through hole is no part of the outline). It is traced from the mesh's own edges
-/// ([`traced_outline`]), so it is as fine as the mesh at any size of part; only where that
+/// An outline, and how it was found.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Outline {
+    pub loops: Vec<Poly>,
+    /// The cells (mm) of the grid it was read on, where the edges it should come from could not
+    /// be followed: a feature narrower than a cell may be missing. `None` when it was traced.
+    pub grid: Option<f64>,
+}
+
+impl Outline {
+    /// The warning that the outline of `of` was read on a grid, if it was.
+    pub fn issue(&self, of: &str) -> Option<crate::notice::Issue> {
+        let cell = self.grid.filter(|_| !self.loops.is_empty())?;
+        let text = format!(
+            "the outline of {of} was read on a grid of {cell:.2} mm, as its own edges could not be followed: a feature narrower than that may be missing from it (pick faces or a sketch as the geometry where one matters)"
+        );
+        Some(crate::notice::Issue::warning("outline_grid", text))
+    }
+}
+
+/// The outline of `mesh` seen along z, the whole of it ([`silhouette`]) or what lies in a
+/// `band` of heights ([`section`]), with how it was found. It is traced from the mesh's own
+/// edges ([`traced_outline`]), so it is as fine as the mesh at any size of part; only where that
 /// disagrees with the part read on a grid ([`settled`]) is the grid's outline used.
-pub fn silhouette(mesh: &DropMesh, tol: f64) -> Result<Vec<Poly>> {
+pub fn outline(mesh: &DropMesh, band: Option<(f64, f64)>, tol: f64) -> Result<Outline> {
     let b = mesh.bounds;
-    if b.is_empty() {
-        return Ok(Vec::new());
+    if b.is_empty() || band.is_some_and(|(z0, z1)| !(z1 > z0)) {
+        return Ok(Outline { loops: Vec::new(), grid: None });
     }
     let probe = Tool::new(0, "probe", ToolKind::FlatEnd, 1e-3);
     let floor = b.min.z - 1.0;
-    let on_part = |p: Vec2| mesh.drop_z(&probe, p, floor).is_some_and(|c| c.z > floor + 0.5);
-    let traced = traced_outline(faces_in_plan(mesh, true, None), join_of(tol));
-    settled(traced, mesh, tol, &on_part)
-}
-
-/// The outline of the part's material between heights `z0` and `z1`, seen along z: where the
-/// part (between its surface seen from above and from below) fills at least `tol` of the band.
-/// A part narrower at that height than at its widest gets the narrower outline. Traced from the
-/// mesh's own edges like [`silhouette`]: where its top stands above the band's foot, and where
-/// its underside lies below the band's head, and of those two what they have in common.
-pub fn section(mesh: &DropMesh, z0: f64, z1: f64, tol: f64) -> Result<Vec<Poly>> {
-    let b = mesh.bounds;
-    if b.is_empty() || !(z1 > z0) {
-        return Ok(Vec::new());
-    }
-    let probe = Tool::new(0, "probe", ToolKind::FlatEnd, 1e-3);
-    let (floor, roof) = (b.min.z - 1.0, b.max.z + 1.0);
+    let join = join_of(tol);
+    let Some((z0, z1)) = band else {
+        let on_part = |p: Vec2| mesh.drop_z(&probe, p, floor).is_some_and(|c| c.z > floor + 0.5);
+        return settled(traced_outline(faces_in_plan(mesh, true, None), join), mesh, tol, &on_part);
+    };
+    let roof = b.max.z + 1.0;
     let margin = tol.max(0.01);
     let in_band = |p: Vec2| {
         let Some(high) = mesh.drop_z(&probe, p, floor).map(|c| c.z) else { return false };
         let Some(low) = mesh.rise_z(&probe, p, roof) else { return false };
         high.min(z1) - low.max(z0) - margin > 0.0
     };
-    let join = join_of(tol);
     let traced = traced_outline(faces_in_plan(mesh, true, Some(z0 + margin)), join)
         .zip(traced_outline(faces_in_plan(mesh, false, Some(z1 - margin)), join))
         .and_then(|(over, under)| common(&over, &under, join));
     settled(traced, mesh, tol, &in_band)
+}
+
+/// The loops of `mesh`'s [`outline`] seen along z: the outer loops of where it stands, holes
+/// through it left out (a through hole is no part of the outline).
+pub fn silhouette(mesh: &DropMesh, tol: f64) -> Result<Vec<Poly>> {
+    Ok(outline(mesh, None, tol)?.loops)
+}
+
+/// The loops of the [`outline`] of the part's material between heights `z0` and `z1`, seen
+/// along z: where the part (between its surface seen from above and from below) fills at least
+/// `tol` of the band. A part narrower at that height than at its widest gets the narrower
+/// outline. Traced from the mesh's own edges: where its top stands above the band's foot, and
+/// where its underside lies below the band's head, and of those two what they have in common.
+pub fn section(mesh: &DropMesh, z0: f64, z1: f64, tol: f64) -> Result<Vec<Poly>> {
+    Ok(outline(mesh, Some((z0, z1)), tol)?.loops)
 }
 
 /// Most edges the traced outline handles, and most pairs of them it compares.
@@ -410,6 +444,9 @@ const WALL_LEAN: f64 = 1e-6;
 /// (all but one in fifty, those where the grid could not find the edge), and within a cell and
 /// a half of every one.
 const OUTLINE_AGREES: f64 = 0.05;
+/// The two are compared this finely (mm) or at the operation's tolerance, whichever is finer:
+/// compared at a coarse tolerance, neither would lie as close to the edge as they must agree.
+const OUTLINE_CHECK: f64 = 0.01;
 
 /// How close two points of the mesh, or a point and an edge, count as joined in the outline. A
 /// mesher lays two faces along one edge each with its own points, microns apart: left apart,
@@ -422,54 +459,88 @@ fn join_of(tol: f64) -> f64 {
 /// they do not or there is none traced. `inside` says where the region is. The two agree when
 /// every point of the grid's outline (each brought onto the region's edge) has the traced one
 /// close by, and the region lies to the left of the traced outline and not to its right, all
-/// along it (but for one place in fifty either way: the grid misses an edge where the region is
-/// narrower than its cells, and a probe beside a short edge in a tight corner reads the far
-/// side). A grid finds no feature narrower than its cells; where it has to stand in, such a
-/// feature may be missed.
-fn settled(traced: Option<Vec<Poly>>, mesh: &DropMesh, tol: f64, inside: &(dyn Fn(Vec2) -> bool + Sync)) -> Result<Vec<Poly>> {
+/// along it ([`round_the_region`]). But for one place in fifty either way: the grid misses an
+/// edge where the region is narrower than its cells, and a probe beside a short edge in a tight
+/// corner reads the far side. A grid finds no feature narrower than its cells; where it has to
+/// stand in, such a feature may be missed, and the outline says so.
+fn settled(traced: Option<Vec<Poly>>, mesh: &DropMesh, tol: f64, inside: &(dyn Fn(Vec2) -> bool + Sync)) -> Result<Outline> {
     let b = mesh.bounds;
     let mut b2 = Aabb2::default();
     b2.add(Vec2::new(b.min.x - 1.0, b.min.y - 1.0));
     b2.add(Vec2::new(b.max.x + 1.0, b.max.y + 1.0));
     let cell = (tol * 2.0).max(0.02).max(b2.diagonal() / 1200.0);
     let fine = tol.max(1e-3);
+    let check = fine.min(OUTLINE_CHECK);
     let map = HeightMap::from_fn(b2, cell, |p| if inside(p) { 1.0 } else { -1.0 })?;
     let outer = |loops: &[Poly]| -> Vec<Poly> {
         let loops = polyline::normalize_set(loops);
         let outer: Vec<Poly> = loops.iter().enumerate().filter(|(i, _)| polyline::nesting_depth(&loops, *i) == 0).map(|(_, l)| l.clone()).collect();
         polyline::normalize_set(&outer)
     };
-    let slim = |loops: &[Poly]| -> Vec<Poly> { loops.iter().map(|l| polyline::simplify_closed(l, fine)).filter(|l| l.len() >= 3).collect() };
+    let slim = |loops: &[Poly], by: f64| -> Vec<Poly> { loops.iter().map(|l| polyline::simplify_closed(l, by)).filter(|l| l.len() >= 3).collect() };
     // The contour of the grid lies between the last cell inside and the first outside, and runs
     // in steps of a cell along an edge that is not square to the grid. A pass that follows the
     // outline would saw from side to side with it, so every point is brought onto the edge.
-    let gridded: Vec<Poly> = outer(&map.contours(0.0)).iter().map(|l| onto_edge(l, cell, fine, inside)).collect();
-    if let Some(traced) = traced.map(|t| outer(&slim(&t))).filter(|t| !t.is_empty()) {
+    let gridded: Vec<Poly> = outer(&map.contours(0.0)).iter().map(|l| onto_edge(l, cell, check, inside)).collect();
+    let traced = traced.map(|t| outer(&slim(&t, check))).and_then(|t| round_the_region(t, (join_of(tol) * 3.0).max(0.01), inside));
+    if let Some(traced) = traced {
         let near = polyline::SegmentGrid::new(&traced);
         let points = gridded.iter().map(Vec::len).sum::<usize>();
         let off = gridded.iter().flatten().filter(|p| !near.within(**p, OUTLINE_AGREES)).count();
         let far = gridded.iter().flatten().any(|p| !near.within(*p, cell * 1.5));
-        if !far && off * 50 <= points && lies_left_of(&traced, (join_of(tol) * 3.0).max(0.01), inside) {
-            return Ok(traced);
+        if !far && off * 50 <= points {
+            let loops = if fine > check { outer(&slim(&traced, fine)) } else { traced };
+            return Ok(Outline { loops, grid: None });
         }
     }
-    Ok(outer(&slim(&gridded)))
+    Ok(Outline { loops: outer(&slim(&gridded, fine)), grid: Some(cell) })
 }
 
-/// Whether the region `inside` tells of lies `beside` to the left of the middle of every edge
-/// of `loops` and not as far to its right, but for one edge in fifty.
-fn lies_left_of(loops: &[Poly], beside: f64, inside: &(dyn Fn(Vec2) -> bool + Sync)) -> bool {
-    let mut edges: Vec<(Vec2, Vec2)> = Vec::new();
-    for l in loops {
+/// Those of `loops` that run round the region `inside` tells of, found by probing the region
+/// itself `beside` the middle of every edge (closer in a loop narrower than that, so a thin
+/// feature is judged as well as a wide one). A loop with no region to the left of most of its
+/// length runs round nothing (a gap between two regions that pass within the join distance of
+/// each other) and is left out, however few edges it has; the grid cannot tell it from a real
+/// feature as small, which has the region on its left. `None` when the loops cannot be trusted:
+/// one has no region to its left along a fiftieth of its length, more than one edge in fifty of
+/// them all has none there or some to its right, or no loop is left.
+fn round_the_region(loops: Vec<Poly>, beside: f64, inside: &(dyn Fn(Vec2) -> bool + Sync)) -> Option<Vec<Poly>> {
+    // Each edge's loop, length, middle and the step to its left.
+    let mut edges: Vec<(usize, f64, Vec2, Vec2)> = Vec::new();
+    for (k, l) in loops.iter().enumerate() {
+        // Half the width of a long thin loop, a quarter of a square's.
+        let step = beside.min(polyline::signed_area(l).abs() / polyline::perimeter(l).max(1e-9));
         for (i, a) in l.iter().enumerate() {
             let b = l[(i + 1) % l.len()];
             if let Some(d) = (b - *a).normalized() {
-                edges.push((a.lerp(b, 0.5), Vec2::new(-d.y, d.x) * beside));
+                edges.push((k, a.dist(b), a.lerp(b, 0.5), Vec2::new(-d.y, d.x) * step));
             }
         }
     }
-    let wrong = crate::par::map(&edges, |(m, left)| !inside(*m + *left) || inside(*m - *left)).into_iter().filter(|w| *w).count();
-    wrong * 50 <= edges.len()
+    // A probe may fall into the crack between two faces a mesher did not join: nothing lies to
+    // the left only where one at half the step finds nothing either.
+    let probed = crate::par::map(&edges, |(_, _, m, left)| (inside(*m + *left) || inside(*m + *left * 0.5), inside(*m - *left)));
+    let mut length = vec![(0.0, 0.0); loops.len()];
+    for ((k, len, _, _), (left, _)) in edges.iter().zip(&probed) {
+        length[*k].0 += len;
+        if !left {
+            length[*k].1 += len;
+        }
+    }
+    let round_nothing = |k: usize| length[k].1 * 2.0 > length[k].0;
+    let mut wrong = 0;
+    let mut kept = 0;
+    for ((k, _, _, _), (left, right)) in edges.iter().zip(&probed) {
+        if !round_nothing(*k) {
+            kept += 1;
+            wrong += usize::from(!left || *right);
+        }
+    }
+    if wrong * 50 > kept || length.iter().any(|(all, empty)| empty * 2.0 <= *all && empty * 50.0 > *all) {
+        return None;
+    }
+    let real: Vec<Poly> = loops.into_iter().enumerate().filter(|(k, _)| !round_nothing(*k)).map(|(_, l)| l).collect();
+    (!real.is_empty()).then_some(real)
 }
 
 /// The faces of `mesh` that look up (or, `up` false, down), each as a polygon in plan that
@@ -852,7 +923,9 @@ fn onto_edge(l: &[Vec2], cell: f64, tol: f64, on_part: &(dyn Fn(Vec2) -> bool + 
 /// known at the points of its own grid and no finer, so this outline is read on that grid; but
 /// the part is known exactly, so where the outline crosses from one point of the grid to the
 /// next it is put where the stock (taken as running straight between the two) meets the part
-/// itself: along a wall of the part the outline follows the wall, not the grid's steps.
+/// itself: along a wall of the part the outline follows the wall, not the grid's steps, and is
+/// as fine as the tolerance. Where the rest stock itself ends, on no wall, it is thinned out to
+/// half a cell: how it runs between the points of the grid is not known, only its steps are.
 pub(crate) fn rest_outline(rest: &HeightMap, model: &DropMesh, tol: f64) -> Result<Vec<Poly>> {
     let probe = Tool::new(0, "probe", ToolKind::FlatEnd, 1e-3);
     let margin = tol.max(0.05);
@@ -864,25 +937,29 @@ pub(crate) fn rest_outline(rest: &HeightMap, model: &DropMesh, tol: f64) -> Resu
         top - part(p) - margin
     });
     let fine = tol.max(1e-3);
-    // A point of the contour lies on the line between two neighbouring points of the grid.
-    let on_part_edge = |p: &Vec2| -> Vec2 {
+    // A point of the contour lies on the line between two neighbouring points of the grid. With
+    // it, whether it is the part that ends the rest stock there (it rises more than the stock
+    // falls).
+    let on_part_edge = |p: &Vec2| -> (Vec2, bool) {
         let (fx, fy) = ((p.x - rest.origin.x) / rest.cell, (p.y - rest.origin.y) / rest.cell);
         let (on_x, on_y) = ((fx - fx.round()).abs() < 1e-6, (fy - fy.round()).abs() < 1e-6);
         if on_x == on_y || fx < 0.0 || fy < 0.0 {
-            return *p;
+            return (*p, false);
         }
         let (i0, j0, i1, j1) = if on_x {
             (fx.round() as usize, fy.floor() as usize, fx.round() as usize, fy.floor() as usize + 1)
         } else {
             (fx.floor() as usize, fy.round() as usize, fx.floor() as usize + 1, fy.round() as usize)
         };
-        let (Some(za), Some(zb)) = (rest.get(i0, j0).filter(|z| z.is_finite()), rest.get(i1, j1).filter(|z| z.is_finite())) else { return *p };
+        let (Some(za), Some(zb)) = (rest.get(i0, j0).filter(|z| z.is_finite()), rest.get(i1, j1).filter(|z| z.is_finite())) else {
+            return (*p, false);
+        };
         let (pa, pb) = (rest.point(i0, j0), rest.point(i1, j1));
         let above = |t: f64| za + (zb - za) * t - part(pa.lerp(pb, t)) - margin > 0.0;
         let (mut a, mut b) = (0.0, 1.0);
         let side = above(a);
         if side == above(b) {
-            return *p;
+            return (*p, false);
         }
         while (b - a) * rest.cell > fine {
             let m = (a + b) * 0.5;
@@ -892,15 +969,37 @@ pub(crate) fn rest_outline(rest: &HeightMap, model: &DropMesh, tol: f64) -> Resu
                 b = m;
             }
         }
-        pa.lerp(pb, (a + b) * 0.5)
+        (pa.lerp(pb, (a + b) * 0.5), (part(pa) - part(pb)).abs() > (za - zb).abs())
     };
-    let loops: Vec<Poly> = field
-        .contours(0.0)
-        .iter()
-        .map(|l| polyline::simplify_closed(&crate::par::map(l, on_part_edge), rest.cell * 0.5))
-        .filter(|l| l.len() >= 3)
-        .collect();
+    let loops: Vec<Poly> =
+        field.contours(0.0).iter().map(|l| thinned(&crate::par::map(l, on_part_edge), fine, rest.cell * 0.5)).filter(|l| l.len() >= 3).collect();
     Ok(polyline::normalize_set(&loops))
+}
+
+/// The closed contour `l` simplified to within `fine` where its points are marked and `coarse`
+/// where they are not, stretch by stretch.
+fn thinned(l: &[(Vec2, bool)], fine: f64, coarse: f64) -> Poly {
+    let n = l.len();
+    let by = |marked: bool| if marked { fine } else { coarse };
+    let Some(first) = (0..n).find(|i| l[*i].1 != l[(i + n - 1) % n].1) else {
+        let all: Poly = l.iter().map(|p| p.0).collect();
+        return polyline::simplify_closed(&all, by(l.first().is_some_and(|p| p.1)));
+    };
+    let mut out: Poly = Vec::new();
+    let mut from = 0;
+    while from < n {
+        let marked = l[(first + from) % n].1;
+        let mut to = from + 1;
+        while to < n && l[(first + to) % n].1 == marked {
+            to += 1;
+        }
+        // Up to the first point of the next stretch, which that one adds.
+        let stretch: Vec<Vec2> = (from..=to).map(|i| l[(first + i) % n].0).collect();
+        let kept = polyline::simplify_open(&stretch, by(marked));
+        out.extend_from_slice(&kept[..kept.len().saturating_sub(1)]);
+        from = to;
+    }
+    out
 }
 
 /// `subject` clipped to the convex, counter-clockwise polygon `clip` (Sutherland–Hodgman).
@@ -939,9 +1038,9 @@ pub fn clip_convex(subject: &[Vec2], clip: &[Vec2]) -> Poly {
 /// edges ([`subtract_traced`]), so what is left of `a` keeps its edges as they were and gets
 /// those of `b` where `b` took a bite; only for loops that cannot be followed is it sampled on
 /// a grid ([`subtract_on_grid`]).
-pub fn subtract(a: &[Poly], b: &[Poly], tol: f64) -> Result<Vec<Poly>> {
+pub fn subtract(a: &[Poly], b: &[Poly], tol: f64) -> Result<Outline> {
     match subtract_traced(a, b, join_of(tol)) {
-        Some(left) => Ok(left),
+        Some(loops) => Ok(Outline { loops, grid: None }),
         None => subtract_on_grid(a, b, tol),
     }
 }
@@ -1038,10 +1137,10 @@ fn subtract_traced(a: &[Poly], b: &[Poly], join: f64) -> Option<Vec<Poly>> {
 
 /// `a` with `b` taken away, sampled on a grid finer than the tolerance allows (at most about
 /// four million cells): each row's spans are exact, the outline between rows is interpolated.
-fn subtract_on_grid(a: &[Poly], b: &[Poly], tol: f64) -> Result<Vec<Poly>> {
+fn subtract_on_grid(a: &[Poly], b: &[Poly], tol: f64) -> Result<Outline> {
     let ba = polyline::bounds_of(a);
     if ba.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Outline { loops: Vec::new(), grid: None });
     }
     let size = ba.size();
     let mut cell = (tol * 2.0).max(0.02);
@@ -1062,7 +1161,7 @@ fn subtract_on_grid(a: &[Poly], b: &[Poly], tol: f64) -> Result<Vec<Poly>> {
         }
     }
     let loops: Vec<Poly> = field.contours(0.0).iter().map(|l| polyline::simplify_closed(l, cell * 0.5)).filter(|l| l.len() >= 3).collect();
-    Ok(polyline::normalize_set(&loops))
+    Ok(Outline { loops: polyline::normalize_set(&loops), grid: Some(cell) })
 }
 
 /// Signed distance along x from `x` to the edge of `spans`: positive inside a span.

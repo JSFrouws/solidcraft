@@ -814,6 +814,28 @@ fn rest_roughing_cuts_only_what_the_larger_tool_left() {
 }
 
 #[test]
+fn a_silhouette_read_on_a_grid_is_in_the_operations_notice() {
+    // Two bodies a hair apart, whose outline cannot be followed between them; and one alone.
+    for (bodies, expected) in [(2, 1), (1, 0)] {
+        let mut s = Session::default();
+        for k in 0..bodies {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 20, "width": 30, "height": 10, "corner": [k as f64 * 20.03, 0, 0], "body_name": format!("Part {k}")}),
+            );
+        }
+        let tool = add_flat(&mut s, 3.0);
+        run(&mut s, "cam.setup.create", json!({"name": "Top", "machine": *TEST_MILL}));
+        run(&mut s, "cam.operation.contour2d", json!({"tool": tool, "geometry": {"source": "silhouette"}, "stepdown": 2}));
+        run(&mut s, "cam.generate", json!({}));
+        let n = run(&mut s, "cam.notices", json!({}));
+        let issues = n["notices"][0]["issues"].as_array().cloned().unwrap_or_default();
+        assert_eq!(issues.iter().filter(|i| i["code"] == "outline_grid" && i["severity"] == "warning").count(), expected, "{bodies} bodies: {n}");
+    }
+}
+
+#[test]
 fn tabs_go_where_the_part_meets_the_contour() {
     // A web cut from above, 3 mm deep, leaving tabs 2 mm high at its bottom. Round a block every
     // tab meets its wall. Round a boss on a wider base, the part's widest outline is the base's,
