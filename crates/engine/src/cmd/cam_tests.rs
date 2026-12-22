@@ -872,6 +872,34 @@ fn a_waterline_inside_the_parts_outline_does_not_gouge_along_the_boundary() {
 }
 
 #[test]
+fn a_cut_within_the_operations_tolerance_or_over_cut_is_no_gouge() {
+    // Finishing over a ball with a coarse tolerance, and with 0.3 mm asked off the part: neither
+    // is a wrong cut.
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 12, "center": [0, 0, 0], "body_name": "Part"}));
+    let tool =
+        run(&mut s, "cam.tool.add", json!({"name": "6 mm ball", "kind": "ball", "diameter": 6, "flute_length": 20, "overall_length": 50}))["id"]
+            .as_u64()
+            .unwrap();
+    let setup = run(&mut s, "cam.setup.create", json!({"name": "Top", "machine": *TEST_MILL}))["id"].as_u64().unwrap();
+    let heights = json!({"bottom": {"from": "model_top", "offset": -8}});
+    let id = |v: Value| v["id"].as_u64().unwrap();
+    let coarse = id(run(&mut s, "cam.operation.parallel", json!({"tool": tool, "stepover": 1.5, "tolerance": 0.2, "heights": heights})));
+    let over = id(run(
+        &mut s,
+        "cam.operation.parallel",
+        json!({"tool": tool, "stepover": 1.5, "stock_to_leave_radial": -0.3, "stock_to_leave_axial": -0.3, "heights": heights}),
+    ));
+    run(&mut s, "cam.generate", json!({}));
+    let sim = run(&mut s, "cam.simulate", json!({"setup": setup}));
+    for op in [coarse, over] {
+        let r = sim["operations"].as_array().unwrap().iter().find(|o| o["id"] == op).unwrap();
+        assert_eq!(r["report"]["gouge_moves"], 0, "operation {op}: {}", r["notice"]);
+    }
+    assert_eq!(sim["total"]["gouge_moves"], 0, "{}", sim["notice"]);
+}
+
+#[test]
 fn the_simulation_reports_a_surface_left_uncut_above_the_bottom_height() {
     // A rough that stops 2 mm above the pocket's floor leaves the floor, a surface facing the
     // tool, uncut: the simulation says how much and where. Cut to the floor, nothing is left.

@@ -136,21 +136,36 @@ feeds, tool changer, collets, rotary capacity, laser module) and the bodies and 
 ## Simulation
 
 `cam.simulate` sweeps every generated operation of a setup through a Z-map of the stock
-(3-axis moves cut; tilted moves are checked for fixture collisions) and reports removed volume,
-material left above the model, gouges, and rapids through stock. `gouge_cells` counts the stock's
-columns cut below the model; a column beside a steep wall is left out, as its height is
-ambiguous. So the feed moves of an end mill are also checked exactly: the tool is dropped on the
-model along each 3-axis move, and `gouge_moves` counts those that take it more than twice the
-`tolerance` (0.05 mm by default) into the model, from above or into a wall from the side
-(`gouge_move`, with the deepest move). Threads, traces and engravings go into the model on
-purpose and are left out, as are drills and chamfer tools. Every move, 3-axis or tilted,
-is checked for the shank (above the flutes) and the holder (above the overall length, when its
-diameter is set) meeting the model (`shank_collision`, `holder_collision`). A 3-axis move, or one
-with the tool held at one tilt, is checked every millimetre along it, and may touch a face by
-the tolerance; a move that turns the tool is checked where it ends. Rapids are checked too, so
-one rapid into the part can count both as a `rapid_collision` (it meets stock) and as a shank or
-holder collision (it meets the model): the counts are separate checks, not to be added up. A
-shank no wider than
+(3-axis moves cut; tilted moves are only checked for collisions) and reports removed volume,
+material left above the model, gouges, and rapids through stock.
+
+**Gouges** are checked in two ways. `gouge_cells` counts the stock's columns cut below the model;
+a column beside a steep wall is left out, as its height is ambiguous. So the feed moves of an end
+mill are also checked exactly: the tool is dropped on the model along each 3-axis move, and
+`gouge_moves` counts those that take it into the model, from above or into a wall from the side,
+by more than the operation was asked for:
+
+- The simulation's `tolerance` (0.05 mm by default) is allowed for the model's facets, and for the
+  toolpath the larger of that and twice the operation's own `tolerance` (it is spent once in
+  sampling the surface and once in simplifying the path). That is 0.1 mm for an operation at the
+  default 0.01 mm, and 0.45 mm for one at 0.2 mm.
+- A negative `stock_to_leave_radial` or `stock_to_leave_axial` is an over-cut asked for, and is
+  allowed on top, each in its own direction.
+
+`gouge_move` names the deepest such move, and `gouge_move_max_mm` how far it cuts into the model:
+the depth below a floor, or the depth into a wall from the side however tall the wall is. (Where
+the tool's axis itself is over the material, it is the depth below the surface.) Threads, traces
+and engravings go into the model on purpose and are left out, as are drills and chamfer tools.
+
+**Collisions.** Every move, 3-axis or tilted, is checked for the shank (above the flutes) and the
+holder (above the overall length, when its diameter is set) meeting the model (`shank_collision`,
+`holder_collision`). A 3-axis move, or one with the tool held at one tilt, is checked every
+millimetre along it, and may touch a face by the tolerance; a move that turns the tool is checked
+where it ends. Rapids are checked too, so one rapid into the part can count both as a
+`rapid_collision` (it meets stock) and as a shank or holder collision (it meets the model): the
+counts are separate checks, not to be added up. On a tilted move every such contact of the shank
+counts, along its whole length, so expect more shank collisions when 5-axis work
+finishes a wall taller than the flutes. On a 3-axis move, a shank no wider than
 the flutes counts only where the top of the flutes is clear of the part, or where the shank is
 more than 0.5 mm in, so the flutes' own contact on a wall is not counted against it. During
 `cam.generate` the same stock is carried from operation to operation, so an operation with

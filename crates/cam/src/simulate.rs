@@ -453,8 +453,10 @@ pub struct MoveGouge {
     pub operation: Option<u64>,
     #[serde(rename = "move")]
     pub move_index: usize,
-    /// Where the tool tip is deepest, and how far below the height at which the tool would touch
-    /// the model there (mm): beside a wall, the height of the wall above the tip.
+    /// Where the tool tip is when the cut is deepest, and how deep the model reaches into the
+    /// tool there (mm), measured from the tool's surface: the depth below a floor, or the depth
+    /// into a wall cut from the side, however tall the wall. Where the tool's axis itself is
+    /// over the wall it is cut from above, and this is the depth below its top.
     pub at: Vec3,
     pub depth_mm: f64,
 }
@@ -620,9 +622,31 @@ fn meets_fixture(fx: &DropMesh, tool: &Tool, prev: Option<Vec3>, m: &crate::tool
     })
 }
 
-/// Simulates a toolpath against the stock map. Moves with the tool axis along z are swept;
-/// every move is checked for collisions of the shank and holder against the model, and
-/// against the fixtures. `model` is the model's Z-map on the stock grid (for gouges), when available.
+/// How far into the model an operation may take the tool, as it was asked to: its own chord
+/// tolerance, and its stock to leave where that is negative (an over-cut).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CutAllowance {
+    pub tolerance: f64,
+    pub radial: f64,
+    pub axial: f64,
+}
+
+impl CutAllowance {
+    pub fn of(op: &crate::setup::Operation) -> Self {
+        CutAllowance { tolerance: op.tolerance, radial: op.stock_to_leave_radial, axial: op.stock_to_leave_axial }
+    }
+
+    /// How deep a tool that does what it was asked to may be in the model's mesh, besides an
+    /// over-cut, in a simulation at `tol`: the mesh's facets may be `tol` off the surface, and
+    /// the operation's path twice its own tolerance off it (it is spent once where the path is
+    /// sampled and once where it is simplified), or `tol` when that is more.
+    pub fn slack(&self, tol: f64) -> f64 {
+        tol + tol.max(2.0 * self.tolerance)
+    }
+}
+
+/// [`simulate_operation`] for a toolpath with no operation behind it: a move more than twice
+/// `tol` into the model is a gouge.
 #[allow(clippy::too_many_arguments)]
 pub fn simulate(
     stock: &mut StockMap,
@@ -633,6 +657,24 @@ pub fn simulate(
     mesh: Option<&DropMesh>,
     fixtures: Option<&DropMesh>,
     tol: f64,
+) -> Result<SimulationReport> {
+    simulate_operation(stock, tool, tp, start, model, mesh, fixtures, tol, &CutAllowance::default())
+}
+
+/// Simulates a toolpath against the stock map. Moves with the tool axis along z are swept;
+/// every move is checked for collisions of the shank and holder against the model, and
+/// against the fixtures. `model` is the model's Z-map on the stock grid (for gouges), when available.
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_operation(
+    stock: &mut StockMap,
+    tool: &Tool,
+    tp: &Toolpath,
+    start: Option<Vec3>,
+    model: Option<&HeightMap>,
+    mesh: Option<&DropMesh>,
+    fixtures: Option<&DropMesh>,
+    tol: f64,
+    allow: &CutAllowance,
 ) -> Result<SimulationReport> {
     crate::positive("tolerance", tol)?;
     let before = stock.volume();
@@ -686,7 +728,7 @@ pub fn simulate(
             }
             (rep.shank_collisions, rep.holder_collisions) = body_collisions(mesh, tool, tp, start, tol);
             if let Some(mesh) = mesh {
-                (rep.gouge_moves, rep.gouge_move_worst) = move_gouges(mesh, tool, tp, start, tol);
+                (rep.gouge_moves, rep.gouge_move_worst) = move_gouges(mesh, tool, tp, start, tol, allow);
             }
             return finish_report(stock, model, before, &start_z, tol, rep);
         }
@@ -725,7 +767,7 @@ pub fn simulate(
     stock.cut_many(tool, &batch);
     (rep.shank_collisions, rep.holder_collisions) = body_collisions(mesh, tool, tp, start, tol);
     if let Some(mesh) = mesh {
-        (rep.gouge_moves, rep.gouge_move_worst) = move_gouges(mesh, tool, tp, start, tol);
+        (rep.gouge_moves, rep.gouge_move_worst) = move_gouges(mesh, tool, tp, start, tol, allow);
     }
     finish_report(stock, model, before, &start_z, tol, rep)
 }
@@ -780,34 +822,82 @@ fn body_collisions(mesh: Option<&DropMesh>, tool: &Tool, tp: &Toolpath, start: O
     (hits.iter().filter(|h| h.0).count(), hits.iter().filter(|h| h.1).count())
 }
 
-/// The 3-axis feed moves that take an end mill into the model: how many, and the deepest. The
-/// tool is dropped on the model along each move, as the toolpaths are made, so a wall cut from
-/// the side is seen however steep it is ([`gouges`] cannot tell it from a wall between two
-/// columns). Rapids are left to the check against the stock.
+/// `tool` with its surface moved inwards by `by` all round, a corner radius included: the body
+/// it leaves has its tip `by` above the tool's own.
+fn shrunk(tool: &Tool, by: f64) -> Tool {
+    use crate::tool::ToolKind;
+    let mut t = tool.clone();
+    let r = (tool.radius() - by).max(1e-3);
+    t.diameter = 2.0 * r;
+    let corner = (tool.corner_radius() - by).min(r);
+    t.kind = match tool.kind {
+        _ if corner < 1e-3 => ToolKind::FlatEnd,
+        ToolKind::BullNose { .. } => ToolKind::BullNose { corner_radius: corner },
+        kind => kind,
+    };
+    t
+}
+
+/// Whether the model reaches more than `by` into the end mill with its tip at `tip`: whether
+/// the tool shrunk by that much still meets it.
+fn reaches_into(mesh: &DropMesh, tool: &Tool, tip: Vec3, by: f64) -> bool {
+    let z = tip.z + by;
+    mesh.drop_z(&shrunk(tool, by), Vec2::new(tip.x, tip.y), z).is_some_and(|c| c.z > z + 1e-9)
+}
+
+/// How deep the model reaches into the end mill with its tip at `tip`, to 0.01 µm, when that is
+/// more than `least`.
+fn depth_into(mesh: &DropMesh, tool: &Tool, tip: Vec3, least: f64) -> Option<f64> {
+    if !reaches_into(mesh, tool, tip, least) {
+        return None;
+    }
+    // Lifted clear, the tool is out of the model: it is no deeper in than that.
+    let lift = mesh.drop_z(tool, Vec2::new(tip.x, tip.y), tip.z)?.z - tip.z;
+    if lift <= least || reaches_into(mesh, tool, tip, lift - 1e-6) {
+        return Some(lift.max(least));
+    }
+    let (mut lo, mut hi) = (least, lift);
+    while hi - lo > 1e-5 {
+        let mid = 0.5 * (lo + hi);
+        if mid <= lo || mid >= hi {
+            break;
+        }
+        if reaches_into(mesh, tool, tip, mid) { lo = mid } else { hi = mid }
+    }
+    Some(hi)
+}
+
+/// The 3-axis feed moves that take an end mill further into the model than `allow` lets them:
+/// how many, and the deepest. The tool is dropped on the model along each move, as the toolpaths
+/// are made, so a wall cut from the side is seen however steep it is ([`gouges`] cannot tell it
+/// from a wall between two columns). Rapids are left to the check against the stock.
 ///
-/// The model's facets and the toolpath may each be `tol` off the surface, so the dropped tool is
-/// narrower by `2 tol` all round and a move counts past `2 tol` deep: a tool running along a
-/// wall cuts nothing. A chord of `√(8 r tol)` is `tol` deep, and the samples are no further
-/// apart, so a cut `3 tol` into a wall is always found.
+/// The dropped tool is shrunk all round by the slack ([`CutAllowance::slack`]): a tool running
+/// along a wall cuts nothing. A negative stock to leave narrows it further by the radial part
+/// and lifts it by the axial part, as the toolpath was made. The samples are close enough that a
+/// cut `tol` past what is allowed is always found. (The sharp corner of a flat end mill shrinks
+/// along its diagonal, so on a slope it may go up to √2 times the slack in.)
 ///
 /// Only end mills: a drill, a chamfer tool or an engraver is meant to cut into the model. So is
 /// an end mill in a thread, a trace or an engraving ([`crate::ops::OpKind::cuts_into_model`]):
 /// `cam.simulate` leaves those operations out.
-pub fn move_gouges(mesh: &DropMesh, tool: &Tool, tp: &Toolpath, start: Option<Vec3>, tol: f64) -> (usize, Option<MoveGouge>) {
+pub fn move_gouges(mesh: &DropMesh, tool: &Tool, tp: &Toolpath, start: Option<Vec3>, tol: f64, allow: &CutAllowance) -> (usize, Option<MoveGouge>) {
     if tp.laser || mesh.is_empty() || !tool.is_end_mill() {
         return (0, None);
     }
     let z = Vec3::new(0.0, 0.0, 1.0);
-    let mut probe = tool.clone();
-    let slack = 2.0 * tol;
-    probe.diameter = (tool.diameter - 2.0 * slack).max(tool.diameter * 0.5);
-    let step = (8.0 * probe.radius() * tol).sqrt().max(1e-3);
+    let slack = allow.slack(tol);
+    let over = |v: f64| if v.is_finite() { (-v).max(0.0) } else { 0.0 };
+    let probe = shrunk(tool, slack + over(allow.radial));
+    let lift = slack + over(allow.axial);
+    // A chord of `√(8 r tol)` is `tol` deep.
+    let step = (8.0 * probe.radius().max(tool.radius() * 0.5) * tol).sqrt().max(1e-3);
     let mut spans: Vec<(usize, Vec3, Vec3)> = Vec::with_capacity(tp.moves.len());
     let mut prev = start;
     for (i, m) in tp.moves.iter().enumerate() {
         let from = prev.unwrap_or(m.to);
         // Above the model's top nothing can be cut.
-        if m.kind != MoveKind::Rapid && (m.axis - z).len() < 1e-6 && from.z.min(m.to.z) < mesh.bounds.max.z - slack {
+        if m.kind != MoveKind::Rapid && (m.axis - z).len() < 1e-6 && from.z.min(m.to.z) < mesh.bounds.max.z - lift {
             spans.push((i, from, m.to));
         }
         prev = Some(m.to);
@@ -819,10 +909,11 @@ pub fn move_gouges(mesh: &DropMesh, tool: &Tool, tp: &Toolpath, start: Option<Ve
         let mut worst: Option<MoveGouge> = None;
         for k in 1..=n {
             let p = if k == n { to } else { from.lerp(to, k as f64 / n as f64) };
-            if let Some(c) = mesh.drop_z(&probe, Vec2::new(p.x, p.y), p.z + slack)
-                && c.z - p.z > worst.map_or(slack, |w| w.depth_mm)
+            let top = p.z + lift;
+            if mesh.drop_z(&probe, Vec2::new(p.x, p.y), top).is_some_and(|c| c.z > top + 1e-9)
+                && let Some(depth_mm) = depth_into(mesh, tool, p, worst.map_or(0.0, |w| w.depth_mm))
             {
-                worst = Some(MoveGouge { operation: None, move_index: i, at: p, depth_mm: c.z - p.z });
+                worst = Some(MoveGouge { operation: None, move_index: i, at: p, depth_mm });
             }
         }
         worst
@@ -960,7 +1051,7 @@ impl SimulationReport {
             let mut i = Issue::error(
                 "gouge_move",
                 format!(
-                    "{} moves take the tool into the model, the deepest {:.3} mm below its surface at x {:.2}, y {:.2}, z {:.2} (move {})",
+                    "{} moves take the tool into the model, the deepest by {:.3} mm (from above or from the side) at x {:.2}, y {:.2}, z {:.2} (move {})",
                     self.gouge_moves, w.depth_mm, w.at.x, w.at.y, w.at.z, w.move_index
                 ),
             )

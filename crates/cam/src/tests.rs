@@ -14,7 +14,7 @@ use crate::ops::{Context, OpKind, ResolvedGeometry, generate};
 use crate::polyline::{self, rect};
 use crate::post::{Post, PostOperation, post_program};
 use crate::setup::{Geometry, Operation, StockShape};
-use crate::simulate::{SimOperation, Simulator, StockMap, model_map, simulate};
+use crate::simulate::{CutAllowance, SimOperation, Simulator, StockMap, model_map, simulate};
 use crate::tool::{Tool, ToolKind};
 use crate::toolpath::{MoveKind, Toolpath};
 
@@ -3218,7 +3218,7 @@ fn roughing_keeps_the_tool_off_the_part_at_its_open_edge() {
         }
         assert!(worst.0 <= 0.1, "terrain {seed}, {name}: the tool cuts {:.2} mm into the part at {:?}", worst.0, worst.1);
         // The simulation's own check along the moves agrees.
-        assert_eq!(crate::simulate::move_gouges(&mesh, &tool, &tp, None, 0.05), (0, None), "terrain {seed}, {name}");
+        assert_eq!(crate::simulate::move_gouges(&mesh, &tool, &tp, None, 0.05, &CutAllowance::default()), (0, None), "terrain {seed}, {name}");
     }
 }
 
@@ -3246,7 +3246,7 @@ fn the_simulation_reports_a_wall_cut_from_the_side() {
     let rep = run(&tool, &along(-2.8));
     assert_eq!((rep.gouge_cells, rep.gouge_moves), (0, 1), "{rep:?}");
     let w = rep.gouge_move_worst.unwrap();
-    assert!(w.move_index == 2 && close(w.depth_mm, 8.0, 1e-9) && close(w.at.y, -2.8, 1e-9), "{w:?}");
+    assert!(w.move_index == 2 && close(w.depth_mm, 0.2, 1e-3) && close(w.at.y, -2.8, 1e-9), "{w:?}");
     assert!(rep.notice().issues.iter().any(|i| i.code == "gouge_move"), "{:?}", rep.notice().issues);
     // Along the wall, and within the tolerance of it, nothing is cut.
     for y in [-3.0, -2.95, -2.91] {
@@ -3276,6 +3276,127 @@ fn the_simulation_reports_a_wall_cut_from_the_side() {
     assert!(!["contour2d", "pocket2d", "slot", "pocket3d", "scallop"].iter().any(|t| cuts_in(t)));
 }
 
+/// Feed moves of `tool` through `points` past the 20 × 20 × 10 block at the origin, checked at
+/// 0.05 mm for an operation allowed `allow`: how many cut into it, and the deepest.
+fn block_gouges(tool: &Tool, points: &[(f64, f64, f64)], allow: CutAllowance) -> (usize, Option<crate::simulate::MoveGouge>) {
+    let mesh = DropMesh::new(&box_mesh(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 20.0, 10.0)));
+    let mut tp = Toolpath::new();
+    for (k, &(x, y, z)) in points.iter().enumerate() {
+        let p = Vec3::new(x, y, z);
+        if k == 0 { tp.rapid(p).unwrap() } else { tp.cut(p, 500.0).unwrap() }
+    }
+    crate::simulate::move_gouges(&mesh, tool, &tp, None, 0.05, &allow)
+}
+
+#[test]
+fn a_cut_into_the_model_is_as_deep_as_it_goes_in_not_as_the_wall_is_tall() {
+    // 0.2 mm into the side of a 10 mm wall, 8 mm below its top, by each kind of end mill.
+    let none = CutAllowance::default();
+    let bull = Tool::new(1, "bull", ToolKind::BullNose { corner_radius: 1.0 }, 6.0);
+    for tool in [flat(6.0), ball(6.0), bull] {
+        let (n, w) = block_gouges(&tool, &[(-6.0, -2.8, 2.0), (26.0, -2.8, 2.0)], none);
+        assert!(n == 1 && w.is_some_and(|w| close(w.depth_mm, 0.2, 1e-3)), "{:?}: {w:?}", tool.kind);
+    }
+    // A plunge is as deep as it goes below the surface, with a tool wider or narrower than that.
+    for d in [6.0, 2.0] {
+        let (n, w) = block_gouges(&flat(d), &[(10.0, 10.0, 15.0), (10.0, 10.0, 7.0)], none);
+        assert!(n == 1 && w.is_some_and(|w| close(w.depth_mm, 3.0, 1e-3)), "{d} mm: {w:?}");
+    }
+    // A low step hit from the side is no deeper than it is high.
+    let (_, w) = block_gouges(&flat(6.0), &[(-6.0, -1.0, 9.5), (26.0, -1.0, 9.5)], none);
+    assert!(w.is_some_and(|w| close(w.depth_mm, 0.5, 1e-3)), "{w:?}");
+    // The plunge is the worst of a toolpath that also grazes the tall wall.
+    let (n, w) = block_gouges(&flat(6.0), &[(-6.0, -2.8, 2.0), (26.0, -2.8, 2.0), (26.0, -2.8, 15.0), (10.0, 10.0, 15.0), (10.0, 10.0, 7.0)], none);
+    assert!(n == 2 && w.is_some_and(|w| w.move_index == 4 && close(w.depth_mm, 3.0, 1e-3)), "{n}, {w:?}");
+}
+
+#[test]
+fn a_bull_nose_cutting_into_a_slope_is_reported() {
+    // A 45° ramp, and a 6 mm bull nose run along its contour line `deep` mm into it (square to
+    // the slope). Its corner shrinks with it when it is dropped narrower, so 0.12 mm counts past
+    // a slack of 0.1 mm, even with a corner radius within that of the tool's radius.
+    let ramp = Mesh {
+        positions: vec![Vec3::new(-20.0, -20.0, -20.0), Vec3::new(20.0, -20.0, 20.0), Vec3::new(20.0, 20.0, 20.0), Vec3::new(-20.0, 20.0, -20.0)],
+        triangles: vec![[0, 1, 2], [0, 2, 3]],
+        ..Default::default()
+    };
+    let mesh = DropMesh::new(&ramp);
+    for corner_radius in [1.0, 2.0, 2.95] {
+        let tool = Tool::new(1, "bull", ToolKind::BullNose { corner_radius }, 6.0);
+        let on = mesh.drop_z(&tool, Vec2::new(0.0, 0.0), -30.0).unwrap().z;
+        for (deep, n) in [(0.08, 0), (0.12, 1)] {
+            let z = on - deep * 2.0f64.sqrt();
+            let mut tp = Toolpath::new();
+            tp.rapid(Vec3::new(0.0, -5.0, z)).unwrap();
+            tp.cut(Vec3::new(0.0, 5.0, z), 500.0).unwrap();
+            let found = crate::simulate::move_gouges(&mesh, &tool, &tp, None, 0.05, &CutAllowance::default());
+            assert_eq!(found.0, n, "corner {corner_radius}, {deep} mm deep: {found:?}");
+            assert!(found.1.is_none_or(|w| close(w.depth_mm, deep, 1e-3)), "corner {corner_radius}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn a_cut_within_the_operations_own_tolerance_is_no_gouge() {
+    // An operation's path may be twice its tolerance off the surface: once where the surface is
+    // sampled and once where the path is simplified. Over a dome at 0.2 mm, that is into the part.
+    let mesh = DropMesh::new(&dome_on_a_slab());
+    let coarse = CutAllowance { tolerance: 0.2, ..Default::default() };
+    for tool in [flat(6.0), ball(6.0)] {
+        for ty in ["parallel", "contour3d", "scallop", "radial", "spiral"] {
+            let kind: OpKind = serde_json::from_value(serde_json::json!({ "type": ty })).unwrap();
+            let mut ctx = ctx_3d(&tool, &mesh, heights(mesh.bounds.max.z + 2.0, 0.0));
+            ctx.tolerance = 0.2;
+            let (tp, _) = generate(&op(kind), &ctx).unwrap();
+            let run = |a: CutAllowance| crate::simulate::move_gouges(&mesh, &tool, &tp, None, 0.05, &a);
+            // (A flat's radial passes happen to stay within 0.1 mm.)
+            assert!(run(CutAllowance::default()).0 > 0 || ty == "radial", "{ty}, {:?}: nothing dips in", tool.kind);
+            assert_eq!(run(coarse), (0, None), "{ty}, {:?}", tool.kind);
+        }
+    }
+    // A cut just past that is still reported: 2 × 0.2 mm, and 0.05 mm for the model's facets.
+    for (deep, n) in [(0.43, 0), (0.47, 1)] {
+        let side = block_gouges(&flat(6.0), &[(-6.0, deep - 3.0, 2.0), (26.0, deep - 3.0, 2.0)], coarse);
+        let floor = block_gouges(&flat(6.0), &[(-6.0, 10.0, 10.0 - deep), (26.0, 10.0, 10.0 - deep)], coarse);
+        for (count, worst) in [side, floor] {
+            assert_eq!(count, n, "{deep}: {worst:?}");
+            assert!(worst.is_none_or(|w| close(w.depth_mm, deep, 1e-3)), "{worst:?}");
+        }
+    }
+}
+
+#[test]
+fn an_over_cut_asked_for_is_no_gouge() {
+    // Negative stock to leave is meant to go into the model: radially into walls, axially into
+    // floors, and neither lets the other through.
+    let allow = |radial: f64, axial: f64| CutAllowance { tolerance: 0.01, radial, axial };
+    let side = |d: f64, a: CutAllowance| block_gouges(&flat(6.0), &[(-6.0, d - 3.0, 2.0), (26.0, d - 3.0, 2.0)], a).0;
+    let floor = |d: f64, a: CutAllowance| block_gouges(&flat(6.0), &[(-6.0, 10.0, 10.0 - d), (26.0, 10.0, 10.0 - d)], a).0;
+    for (cut, mine, other) in
+        [(&side as &dyn Fn(f64, CutAllowance) -> usize, allow(-0.3, 0.0), allow(0.0, -0.3)), (&floor, allow(0.0, -0.3), allow(-0.3, 0.0))]
+    {
+        // Up to the 0.3 mm asked for and the 0.1 mm slack; 0.02 mm more is a gouge.
+        assert_eq!([cut(0.3, mine), cut(0.38, mine), cut(0.42, mine)], [0, 0, 1]);
+        assert_eq!([cut(0.08, other), cut(0.12, other), cut(0.3, other)], [0, 1, 1]);
+        // Stock left on leaves the check of the model as it is.
+        assert_eq!([cut(0.08, allow(0.5, 0.5)), cut(0.12, allow(0.5, 0.5))], [0, 1]);
+    }
+    // The operations themselves, over a dome with a finer tolerance than the over-cut.
+    let mesh = DropMesh::new(&dome_on_a_slab());
+    for (radial, axial) in [(-0.3, 0.0), (0.0, -0.3), (-0.3, -0.3)] {
+        for ty in ["parallel", "contour3d"] {
+            let tool = ball(6.0);
+            let kind: OpKind = serde_json::from_value(serde_json::json!({ "type": ty })).unwrap();
+            let mut ctx = ctx_3d(&tool, &mesh, heights(mesh.bounds.max.z + 2.0, 0.0));
+            (ctx.stock_to_leave_radial, ctx.stock_to_leave_axial) = (radial, axial);
+            let (tp, _) = generate(&op(kind), &ctx).unwrap();
+            let run = |a: CutAllowance| crate::simulate::move_gouges(&mesh, &tool, &tp, None, 0.05, &a);
+            assert!(run(CutAllowance::default()).0 > 0, "{ty} {radial} {axial}: nothing cut in");
+            assert_eq!(run(CutAllowance { tolerance: ctx.tolerance, radial, axial }), (0, None), "{ty} {radial} {axial}");
+        }
+    }
+}
+
 #[test]
 fn no_3d_operation_is_reported_as_cutting_into_the_model() {
     // 3D operations with each kind of end mill, on smooth, boxy and bumpy parts. (A bull nose
@@ -3293,7 +3414,7 @@ fn no_3d_operation_is_reported_as_cutting_into_the_model() {
                 let mut ctx = ctx_3d(&tool, mesh, heights(mesh.bounds.max.z + 2.0, mesh.bounds.min.z));
                 ctx.tolerance = 0.02;
                 let Ok((tp, _)) = generate(&op(kind), &ctx) else { continue };
-                let found = crate::simulate::move_gouges(mesh, &tool, &tp, None, 0.05);
+                let found = crate::simulate::move_gouges(mesh, &tool, &tp, None, 0.05, &CutAllowance::default());
                 assert_eq!(found, (0, None), "{ty} with {:?}", tool.kind);
                 ran += usize::from(tp.moves.len() > 10);
             }

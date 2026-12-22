@@ -2677,8 +2677,11 @@ fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         };
         let Some(tool) = s.doc.manufacture.tools.get(op.tool) else { continue };
-        let mut rep = cam::simulate::simulate(&mut stock, tool, &g.toolpath, None, Some(&model_map), Some(&model), fixture.as_ref(), tol)
-            .map_err(|e| engine_err(cmd, e))?;
+        // What the operation was asked to take from the model (its tolerance, an over-cut) is no gouge.
+        let allow = cam::simulate::CutAllowance::of(op);
+        let mut rep =
+            cam::simulate::simulate_operation(&mut stock, tool, &g.toolpath, None, Some(&model_map), Some(&model), fixture.as_ref(), tol, &allow)
+                .map_err(|e| engine_err(cmd, e))?;
         if let Some(k) = program.iter().position(|o| o.id == op.id) {
             rep.set_over_depth(&over_depth, &program, &steps, Some(k));
         }
