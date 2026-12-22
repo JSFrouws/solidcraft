@@ -172,6 +172,7 @@ fn block_is_faced_roughed_profiled_and_drilled() {
     // Simulation: no gouges, no rapids through stock, most of the stock around the part gone.
     let sim = run(&mut s, "cam.simulate", json!({"setup": setup}));
     assert_eq!(sim["total"]["gouge_cells"], 0, "{}", sim["notice"]);
+    assert_eq!(sim["total"]["gouge_moves"], 0, "{}", sim["notice"]);
     assert_eq!(sim["total"]["rapid_collisions"], 0, "{}", sim["notice"]);
     assert!(sim["total"]["removed_volume_mm3"].as_f64().unwrap() > 1500.0, "{}", sim["notice"]);
     assert_eq!(sim["notice"]["status"], "ok", "{}", sim["notice"]);
@@ -840,6 +841,7 @@ fn tabs_go_where_the_part_meets_the_contour() {
         let n = run(&mut s, "cam.notices", json!({}));
         let sim = run(&mut s, "cam.simulate", json!({"setup": setup}));
         assert_eq!(sim["total"]["gouge_cells"], 0, "boss {boss}, within heights {within_heights}: {}", sim["notice"]);
+        assert_eq!(sim["total"]["gouge_moves"], 0, "boss {boss}, within heights {within_heights}: {}", sim["notice"]);
         n["notices"].as_array().unwrap().iter().find(|o| o["operation"] == op).cloned().unwrap()
     };
     let block = tabs(false, false);
@@ -866,6 +868,7 @@ fn a_waterline_inside_the_parts_outline_does_not_gouge_along_the_boundary() {
     run(&mut s, "cam.generate", json!({}));
     let sim = run(&mut s, "cam.simulate", json!({"setup": setup}));
     assert_eq!(sim["total"]["gouge_cells"], 0, "{}", sim["notice"]);
+    assert_eq!(sim["total"]["gouge_moves"], 0, "{}", sim["notice"]);
 }
 
 #[test]

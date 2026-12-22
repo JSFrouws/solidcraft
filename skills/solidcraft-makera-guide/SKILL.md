@@ -118,12 +118,12 @@ Turn each issue into one plain sentence and fix it, or ask when it is their choi
 | `tool_too_large` | "That tool does not fit this feature." | The `suggestion` gives the largest that fits |
 | `no_toolpath` | "This operation found nothing to cut." | Check its geometry, heights and tool |
 | `stale` | "Something above it changed; it needs regenerating." | `cam.generate {}` |
-| `gouge` (from simulate) | "The tool cuts into the finished part here." | Never post; fix it first |
+| `gouge`, `gouge_move` (from simulate) | "The tool cuts into the finished part here." | Never post; fix it first |
 | `rapid_collision`, `shank_collision`, `holder_collision`, `fixture_collision` | "The tool or holder would hit material or a clamp." | Never post; raise heights or change the plan |
 | `no_laser` | "This machine has no laser module." | Use a machine preset with the laser |
 
 ## 6. Simulate before anything else
-1. `cam.simulate {}`: `gouge_cells`, `rapid_collisions`, `shank_collisions`,
+1. `cam.simulate {}`: `gouge_cells`, `gouge_moves`, `rapid_collisions`, `shank_collisions`,
    `holder_collisions` and `fixture_collisions` must all be 0. `rest_volume_mm3` is material
    left above the part: after the finish it should be small; say where it is if it is not.
 2. Show them: `cam.simulate.show {"progress":0.5}` and `cam.simulate.show {"progress":1}`, each
