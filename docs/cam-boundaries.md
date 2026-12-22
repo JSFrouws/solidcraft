@@ -69,7 +69,7 @@ Every area operation has a `boundary`:
 | anything with a selection (faces, sketch, loops, silhouette geometry), roughing | selection | inside | the whole tool stays within what was picked |
 | anything with a selection, finishing | selection | center | all of what was picked is machined |
 | 3D roughing (`pocket3d`, `adaptive3d`) on a part | part | outside, plus one tool radius | a ring a tool wide is cleared around the part, so walls are open for finishing, and the stock far from the part is left alone |
-| wall finishing (`contour3d`, `steep_shallow`) | part | outside | the tool reaches every wall from outside |
+| wall finishing (`contour3d`, `steep_shallow`) | part | outside | the tool reaches every wall from outside; the waterlines may run past the outline's edge by the stock to leave and a few map cells, so a level round an outer wall stays whole |
 | surface finishing (`parallel`, `scallop`, `spiral`, `radial`, `pencil`, `horizontal`, `morphed_spiral`, `project`, `morph`, `multi_axis_contour`) | part | center | no passes run over the stock around the part |
 | a setup with no bodies | stock | outside | there is no part to follow |
 
