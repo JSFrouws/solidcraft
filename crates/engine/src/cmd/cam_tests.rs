@@ -1706,3 +1706,37 @@ fn face_with_no_heights_stops_at_the_model_top() {
     let face = run(&mut s, "cam.operation.set", json!({"operation": id, "type": "face"}));
     assert_eq!(face["heights"]["bottom"], json!({"from": "model_top", "offset": 0.0}), "{face}");
 }
+
+#[test]
+fn a_bore_of_holes_of_different_sizes_bores_each_to_its_own_size() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 10, "body_name": "Part"}));
+    run(&mut s, "solid.hole", json!({"position": [15, 15, 10], "diameter": 8, "depth": 10}));
+    run(&mut s, "solid.hole", json!({"position": [40, 15, 10], "diameter": 16, "depth": 10}));
+    let setup = run(&mut s, "cam.setup.create", json!({}))["id"].as_u64().unwrap();
+    let tool = run(&mut s, "cam.tool.add", json!({"name": "4 mm", "kind": "flat", "diameter": 4, "flute_length": 20}))["id"].as_u64().unwrap();
+    run(
+        &mut s,
+        "cam.operation.add",
+        json!({"setup": setup, "type": "bore", "tool": tool, "geometry": {"source": "faces", "points": [[19, 15, 5], [48, 15, 5]]}}),
+    );
+    run(&mut s, "cam.generate", json!({"setup": setup}));
+    let sim = run(&mut s, "cam.simulate", json!({"setup": setup}));
+    assert!(!sim.to_string().contains("below the model"), "each hole bored to its own size, none oversize: {sim}");
+    // Picked with Holes (the clicks on each hole's wall), small hole first: the small one is not
+    // bored to the big one's size.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 10, "body_name": "Part"}));
+    run(&mut s, "solid.hole", json!({"position": [15, 15, 10], "diameter": 8, "depth": 10}));
+    run(&mut s, "solid.hole", json!({"position": [40, 15, 10], "diameter": 16, "depth": 10}));
+    let setup = run(&mut s, "cam.setup.create", json!({}))["id"].as_u64().unwrap();
+    let tool = run(&mut s, "cam.tool.add", json!({"name": "4 mm", "kind": "flat", "diameter": 4, "flute_length": 20}))["id"].as_u64().unwrap();
+    run(
+        &mut s,
+        "cam.operation.add",
+        json!({"setup": setup, "type": "bore", "tool": tool, "geometry": {"source": "holes", "points": [[19, 15, 5], [48, 15, 5]]}}),
+    );
+    run(&mut s, "cam.generate", json!({"setup": setup}));
+    let sim = run(&mut s, "cam.simulate", json!({"setup": setup}));
+    assert!(!sim.to_string().contains("below the model"), "holes picked one by one keep their own sizes: {sim}");
+}

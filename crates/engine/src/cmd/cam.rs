@@ -1942,6 +1942,8 @@ fn resolve_geometry(
                             notice.issue(Issue::warning("hole_not_aligned", format!("the hole at {pt:?} is not along the tool axis")));
                         }
                         g.holes.push(to_op(top));
+                        g.hole_diameters.resize(g.holes.len() - 1, g.hole_diameter);
+                        g.hole_diameters.push(2.0 * radius);
                         if g.hole_diameter > 0.0 && (g.hole_diameter - 2.0 * radius).abs() > tol {
                             notice.issue(Issue::warning(
                                 "hole_diameters_differ",
@@ -2022,6 +2024,8 @@ fn resolve_geometry(
                     }
                 }
                 g.holes.push(top);
+                // Each hole keeps its own size: holes of different sizes are each bored to theirs.
+                g.hole_diameters.push(d);
                 g.hole_diameter = d;
             }
         }
