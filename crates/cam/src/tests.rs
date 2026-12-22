@@ -4604,11 +4604,16 @@ fn an_undercut_beside_tilted_moves_is_not_said_to_stay_uncut() {
 /// The rings of one level of `region`, cut with an 8 mm flat end mill: the toolpath, the rings
 /// and how often the tool ramps or plunges in.
 fn ring_level(region: &[Vec<Vec2>], stepover: f64, order: crate::ops::RingOrder) -> (Toolpath, usize, usize) {
+    ring_level_staying_down(region, stepover, order, 0.0)
+}
+
+/// The same with a `stay_down_distance`.
+fn ring_level_staying_down(region: &[Vec<Vec2>], stepover: f64, order: crate::ops::RingOrder, stay_down_distance: f64) -> (Toolpath, usize, usize) {
     let tool = flat(8.0);
     let mesh = box_mesh(Vec3::new(0.0, 0.0, -10.0), Vec3::new(1.0, 1.0, 0.0));
     let mesh = DropMesh::new(&mesh);
     let ctx = ctx_3d(&tool, &mesh, heights(0.0, -10.0));
-    let linking = crate::linking::Linking { ramp: crate::linking::Ramp::Plunge, ..Default::default() };
+    let linking = crate::linking::Linking { ramp: crate::linking::Ramp::Plunge, stay_down_distance, ..Default::default() };
     let lk = crate::linking::Linker { tool: &tool, heights: ctx.heights, linking, tolerance: 0.01 };
     let mut tp = Toolpath::new();
     let rings = crate::ops::two_d::pocket_level(&mut tp, &lk, region, -3.0, stepover, Default::default(), true, order, 0.0, 0.01).unwrap();
@@ -4618,9 +4623,15 @@ fn ring_level(region: &[Vec<Vec2>], stepover: f64, order: crate::ops::RingOrder)
 
 /// Two 60 mm squares joined by a neck `neck` mm wide.
 fn dumbbell(neck: f64) -> Vec<Vec2> {
-    let (v, lo, hi) = (Vec2::new, 30.0 - neck / 2.0, 30.0 + neck / 2.0);
-    let left = [v(0.0, 60.0), v(0.0, 0.0), v(60.0, 0.0), v(60.0, lo)];
-    let right = [v(100.0, lo), v(100.0, 0.0), v(160.0, 0.0), v(160.0, 60.0), v(100.0, 60.0), v(100.0, hi), v(60.0, hi), v(60.0, 60.0)];
+    squares_joined(60.0, 40.0, neck)
+}
+
+/// Two squares of `side` mm, `apart` mm from each other, joined by a neck `neck` mm wide.
+fn squares_joined(side: f64, apart: f64, neck: f64) -> Vec<Vec2> {
+    let (v, lo, hi) = (Vec2::new, (side - neck) / 2.0, (side + neck) / 2.0);
+    let (b, c) = (side + apart, side * 2.0 + apart);
+    let left = [v(0.0, side), v(0.0, 0.0), v(side, 0.0), v(side, lo)];
+    let right = [v(b, lo), v(b, 0.0), v(c, 0.0), v(c, side), v(b, side), v(b, hi), v(side, hi), v(side, side)];
     left.into_iter().chain(right).collect()
 }
 
@@ -4658,6 +4669,29 @@ fn rings_go_by_depth_or_by_area_and_every_ring_is_cut_either_way() {
     assert!(entries_of[1] <= 3 && entries_of[0] > 2 * entries_of[1], "entries by depth and by area: {entries_of:?}");
 }
 
+/// The deepest sideways bite a link at the cutting level takes: how far it gets from everything
+/// cut before it, and where.
+fn deepest_link(tp: &Toolpath) -> (f64, Vec2) {
+    let mut cut: Vec<(Vec2, Vec2)> = Vec::new();
+    let mut worst = (0.0f64, Vec2::new(0.0, 0.0));
+    for w in tp.moves.windows(2) {
+        let (a, b) = (Vec2::new(w[0].to.x, w[0].to.y), Vec2::new(w[1].to.x, w[1].to.y));
+        if w[0].to.z > -3.0 + 1e-9 || w[1].to.z > -3.0 + 1e-9 {
+            continue;
+        }
+        if w[1].kind == MoveKind::Link {
+            for p in crate::ops::sample_segment(a, b, 0.5) {
+                let d = cut.iter().map(|(c, e)| polyline::point_segment(p, *c, *e).0).fold(f64::INFINITY, f64::min);
+                if d > worst.0 {
+                    worst = (d, p);
+                }
+            }
+        }
+        cut.push((a, b));
+    }
+    worst
+}
+
 #[test]
 fn links_between_rings_never_cut_a_slot_through_a_neck() {
     // Through a neck a little wider than the rings' spacing there is no ring along its middle:
@@ -4667,22 +4701,29 @@ fn links_between_rings_never_cut_a_slot_through_a_neck() {
     for neck in [1.0, 3.0, 5.0, 6.0, 7.0, 9.0, 12.0] {
         for order in [RingOrder::ByDepth, RingOrder::ByArea] {
             let (tp, ..) = ring_level(&[dumbbell(neck)], stepover, order);
-            let mut cut: Vec<(Vec2, Vec2)> = Vec::new();
-            for w in tp.moves.windows(2) {
-                let (a, b) = (Vec2::new(w[0].to.x, w[0].to.y), Vec2::new(w[1].to.x, w[1].to.y));
-                if w[0].to.z > -3.0 + 1e-9 || w[1].to.z > -3.0 + 1e-9 {
-                    continue;
-                }
-                if w[1].kind == MoveKind::Link && a.dist(b) > stepover * 3.0 {
-                    for p in crate::ops::sample_segment(a, b, 0.5) {
-                        let d = cut.iter().map(|(c, e)| polyline::point_segment(p, *c, *e).0).fold(f64::INFINITY, f64::min);
-                        assert!(d <= stepover * 1.1, "{order:?}, neck {neck}: the link at {p:?} is {d:.2} mm from everything cut");
-                    }
-                }
-                cut.push((a, b));
+            let (d, p) = deepest_link(&tp);
+            assert!(d <= stepover * 1.1, "{order:?}, neck {neck}: the link at {p:?} is {d:.2} mm from everything cut");
+        }
+    }
+}
+
+#[test]
+fn a_long_stay_down_distance_never_takes_a_link_through_uncut_rings() {
+    // One square done, the next ring is the innermost of the other one. It is within the
+    // stay-down distance, but all of that square's other rings still stand in between.
+    use crate::ops::RingOrder;
+    let stepover = 3.2;
+    let mut slots = Vec::new();
+    for (region, stay_down) in [(squares_joined(18.0, 4.0, 6.0), 30.0), (squares_joined(30.0, 10.0, 12.0), 30.0), (dumbbell(12.0), 300.0)] {
+        for order in [RingOrder::ByArea, RingOrder::ByDepth] {
+            let (tp, ..) = ring_level_staying_down(std::slice::from_ref(&region), stepover, order, stay_down);
+            let (d, p) = deepest_link(&tp);
+            if d > stepover * 1.1 {
+                slots.push(format!("{order:?}, stay down {stay_down}: the link at {p:?} is {d:.2} mm from everything cut"));
             }
         }
     }
+    assert!(slots.is_empty(), "{slots:#?}");
 }
 
 #[test]
@@ -4710,7 +4751,17 @@ fn the_ring_order_is_a_choice_of_both_pocket_operations_and_old_designs_keep_the
 }
 
 #[test]
-fn ordering_finely_drawn_rings_takes_no_time() {
+fn ordering_rings_goes_over_the_outline_a_few_times_a_ring() {
+    // Counted, not timed: a time limit fails on a busy machine.
+    let looks = |region: &[Vec<Vec2>], stepover: f64, order: crate::ops::RingOrder| {
+        // Making the rings looks at edges too: only what comes on top of that is the ordering.
+        let start = polyline::LOOKED_AT.get();
+        crate::offset::inward_family(region, stepover, 0.01, 1000).unwrap();
+        let offsets = polyline::LOOKED_AT.get() - start;
+        let (_, rings, _) = ring_level(region, stepover, order);
+        let outline: usize = region.iter().map(Vec::len).sum();
+        (polyline::LOOKED_AT.get() - start - 2 * offsets) as f64 / (rings * outline) as f64
+    };
     // Rings of thousands of points, small ones far from large ones: asking a fine grid for the
     // nearest edge of a far ring made this take minutes.
     let blob = |c: Vec2, r: f64| -> Vec<Vec2> {
@@ -4722,13 +4773,18 @@ fn ordering_finely_drawn_rings_takes_no_time() {
             })
             .collect()
     };
-    let t = std::time::Instant::now();
-    let region: Vec<Vec<Vec2>> = (0..6).map(|k| blob(Vec2::new(90.0 * k as f64, 0.0), 10.0 + 6.0 * k as f64)).collect();
-    let region = polyline::normalize_set(&region);
-    let family = crate::offset::inward_family(&region, 3.2, 0.01, 1000).unwrap();
-    let offsets = t.elapsed();
-    let (_, rings, _) = ring_level(&region, 3.2, crate::ops::RingOrder::ByArea);
-    assert!(rings >= family.len());
-    let spent = t.elapsed().saturating_sub(offsets * 2);
-    assert!(spent.as_secs_f64() < 5.0 + offsets.as_secs_f64(), "ordering took {spent:?} (offsets {offsets:?})");
+    let blobs: Vec<Vec<Vec2>> = (0..6).map(|k| blob(Vec2::new(90.0 * k as f64, 0.0), 10.0 + 6.0 * k as f64)).collect();
+    // A plate with 49 islands: 49 rings have their turn at once, and testing the way
+    // to each of them against the whole outline took longer than all the rest.
+    let island = |k: usize| polyline::circle(Vec2::new(20.0 + 30.0 * (k % 7) as f64, 20.0 + 30.0 * (k / 7) as f64), 5.0, 0.002);
+    let (v, side) = (Vec2::new, 220.0);
+    let plate: Vec<Vec<Vec2>> = std::iter::once(vec![v(0.0, 0.0), v(side, 0.0), v(side, side), v(0.0, side)])
+        .chain((0..49).map(|k| island(k).into_iter().rev().collect()))
+        .collect();
+    for order in [crate::ops::RingOrder::ByDepth, crate::ops::RingOrder::ByArea] {
+        for (what, region, stepover) in [("blobs", polyline::normalize_set(&blobs), 3.2), ("islands", plate.clone(), 2.0)] {
+            let times = looks(&region, stepover, order);
+            assert!(times < 4.0, "{order:?}, {what}: the outline is gone over {times:.1} times a ring");
+        }
+    }
 }

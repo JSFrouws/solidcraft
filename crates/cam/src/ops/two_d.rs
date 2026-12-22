@@ -230,28 +230,47 @@ impl RingQueue {
     }
 
     /// The next ring, the point on it to start at, and whether the tool goes there without
-    /// lifting. `down`: it stands at this level now.
-    fn next(&mut self, last: Option<Vec2>, down: bool, region: &[Poly], near: f64, far: f64) -> Option<(Poly, Vec2, bool)> {
+    /// lifting: the nearest ring it can reach that way, at most `far` away, else the nearest of
+    /// all. `down`: it stands at this level now.
+    fn next(&mut self, last: Option<Vec2>, down: bool, region: &[Poly], far: f64) -> Option<(Poly, Vec2, bool)> {
         let turn = self.ready.iter().map(|&k| self.turns[k]).min()?;
-        let mut best: Option<(bool, f64, usize, usize, Vec2)> = None; // (lifts, distance, slot, ring, start)
-        for (slot, &k) in self.ready.iter().enumerate().filter(|(_, k)| self.turns[**k] == turn) {
-            let ring = &self.rings[k];
-            let Some(from) = last else {
-                best = Some((true, 0.0, slot, k, ring.first().copied().unwrap_or_default()));
-                break;
-            };
-            let here = Aabb2 { min: from, max: from };
-            if best.as_ref().is_some_and(|b| !b.0 && box_gap(&here, &self.boxes[k]) >= b.1) {
-                continue;
+        let mut slots = (0..self.ready.len()).filter(|&s| self.turns[self.ready[s]] == turn);
+        let (slot, start, stay) = match last {
+            None => {
+                let slot = slots.next()?;
+                (slot, self.rings[self.ready[slot]].first().copied().unwrap_or_default(), false)
             }
-            let (d, start) = super::nearest_on(ring, from);
-            let stay = down && d <= far && polyline::segment_inside(region, from, start, 1e-6) && (d <= near || self.cleared(from, start));
-            if best.as_ref().is_none_or(|b| (!stay, d) < (b.0, b.1)) {
-                best = Some((!stay, d, slot, k, start));
+            Some(from) => {
+                // Measuring a ring and testing the way to it cost far more than the distance to
+                // its box, so both wait until no other ring can be nearer. Nearest last.
+                let here = Aabb2 { min: from, max: from };
+                let mut unmeasured: Vec<(f64, usize)> = slots.map(|s| (box_gap(&here, &self.boxes[self.ready[s]]), s)).collect();
+                unmeasured.sort_by(|a, b| b.0.total_cmp(&a.0));
+                let mut measured: Vec<(f64, usize, Vec2)> = Vec::new();
+                let mut nearest = None;
+                loop {
+                    while let Some(&(gap, s)) = unmeasured.last()
+                        && measured.last().is_none_or(|m| gap <= m.0)
+                    {
+                        unmeasured.pop();
+                        let (d, start) = super::nearest_on(&self.rings[self.ready[s]], from);
+                        let at = measured.partition_point(|m| (m.0, m.1) > (d, s));
+                        measured.insert(at, (d, s, start));
+                    }
+                    let Some((d, s, start)) = measured.pop() else { break };
+                    nearest.get_or_insert((s, start, false));
+                    if !down || d > far {
+                        break;
+                    }
+                    if self.cleared(from, start) && polyline::segment_inside(region, from, start, 1e-6) {
+                        nearest = Some((s, start, true));
+                        break;
+                    }
+                }
+                nearest?
             }
-        }
-        let (lifts, _, slot, k, start) = best?;
-        self.ready.swap_remove(slot);
+        };
+        let k = self.ready.swap_remove(slot);
         self.done[k] = true;
         for &w in &self.then[k] {
             self.waits[w] -= 1;
@@ -259,16 +278,26 @@ impl RingQueue {
                 self.ready.push(w);
             }
         }
-        Some((self.rings[k].clone(), start, !lifts))
+        Some((self.rings[k].clone(), start, stay))
     }
 
-    /// Whether the tool can go from `a` to `b` without a deeper bite than a ring takes: all the
-    /// way it stays within a stepover of rings that are cut. (Crossing no uncut ring is not
-    /// enough: a neck narrower than two stepovers has none along its middle.)
+    /// Whether the tool can go from `a`, where it stands, to `b` without a deeper bite than a
+    /// ring takes: all the way it stays within a stepover of `a` or of rings that are cut.
+    /// (Crossing no uncut ring is not enough: a neck narrower than two stepovers has none along
+    /// its middle.)
     fn cleared(&self, a: Vec2, b: Vec2) -> bool {
+        let way = polyline::bounds(&[a, b]);
+        let mut beside: Vec<usize> = (0..self.rings.len()).filter(|&k| self.done[k] && box_gap(&way, &self.boxes[k]) <= self.reach).collect();
         super::sample_segment(a, b, self.reach * 0.25).into_iter().all(|p| {
             let at = Aabb2 { min: p, max: p };
-            (0..self.rings.len()).any(|k| self.done[k] && box_gap(&at, &self.boxes[k]) <= self.reach && self.grids[k].within(p, self.reach))
+            let near = |k: usize| box_gap(&at, &self.boxes[k]) <= self.reach && self.grids[k].within(p, self.reach);
+            if p.dist(a) <= self.reach {
+                return true;
+            }
+            let Some(i) = beside.iter().position(|&k| near(k)) else { return false };
+            // The next point is most likely beside the same ring.
+            beside.swap(0, i);
+            true
         })
     }
 }
@@ -332,14 +361,13 @@ pub fn pocket_level(
     let rings: Vec<(usize, Poly)> =
         family.into_iter().enumerate().flat_map(|(depth, level)| level.into_iter().filter(|p| p.len() >= 3).map(move |p| (depth, p))).collect();
     let mut order = RingQueue::new(rings, ring_order, stepover, inside_out, tol);
-    // Consecutive rings are a stepover apart: stay down between them. Farther on, the tool
-    // stays down only where the way is cleared already.
-    let near = lk.linking.stay_down_distance.max(stepover * 3.0);
-    let far = near.max(lk.tool.diameter * CLEARED_LINK_DIAMETERS);
+    // How far the tool may go at this level. Any distance is only for ground that is cleared
+    // already: no setting takes the tool through rings that are still to be cut.
+    let far = lk.linking.stay_down_distance.max(lk.tool.diameter * CLEARED_LINK_DIAMETERS);
     let mut count = 0usize;
     let mut last: Option<Vec2> = tp.last_position().map(|p| Vec2::new(p.x, p.y));
     let mut down = tp.last_position().is_some_and(|p| (p.z - z).abs() < 1e-9);
-    while let Some((ring, start, stay)) = order.next(last, down, cl_region, near, far) {
+    while let Some((ring, start, stay)) = order.next(last, down, cl_region, far) {
         // Holes (clockwise in the normalized region) are islands: the tool runs around them
         // the other way round, so orient by the ring's role.
         let oriented = orient_for(&super::start_at(&ring, start), direction, polyline::is_ccw(&ring));

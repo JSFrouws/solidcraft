@@ -998,6 +998,7 @@ pub fn sample_segment(a: Vec2, b: Vec2, step: f64) -> Vec<Vec2> {
 /// The point of a closed loop nearest `from`, and how far it is.
 pub fn nearest_on(p: &[Vec2], from: Vec2) -> (f64, Vec2) {
     let n = p.len();
+    polyline::count_looks(n);
     let mut best = (f64::INFINITY, p.first().copied().unwrap_or(from));
     for i in 0..n {
         let (a, b) = (p[i], p[(i + 1) % n]);
