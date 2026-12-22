@@ -1199,6 +1199,9 @@ fn a_second_setup_turns_the_part_over_and_starts_from_what_the_first_left() {
     run(&mut s, "cam.operation.pocket3d", json!({"setup": top_id, "tool": small, "stepover": 1.5, "stepdown": 3}));
     // The bottom: turned over about x, its stock what the top setup leaves (the default for a
     // later setup), its origin at the turned-over stock's front-left top corner.
+    // `flip: true` names no axis: refused, not silently machined from the top again.
+    let e = fails(&mut s, "cam.setup.create", json!({"name": "Bottom", "flip": true}));
+    assert!(e.contains("`x` or `y`"), "{e}");
     let bottom = run(&mut s, "cam.setup.create", json!({"name": "Bottom", "flip": "x"}));
     let bottom_id = bottom["id"].as_u64().unwrap();
     assert_eq!(bottom["stock"]["mode"], "from_setup");

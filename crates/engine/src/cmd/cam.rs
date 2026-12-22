@@ -647,7 +647,7 @@ fn setup_create(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("no body `{b}`")));
         }
     }
-    let flip = str_(p, "flip").map(str::to_string);
+    let flip = flip_param(p, cmd)?;
     let before = s.doc.manufacture.setups.last();
     // A later setup is measured from the one before (turned over with `flip`), and carries its
     // stock over: it starts from what the setups before it left.
@@ -706,8 +706,8 @@ fn setup_set(s: &mut Session, p: &Value) -> Result<Value> {
         st.program = prog.to_string();
     }
     previous_setup(s, &st).map_err(|e| bad(cmd, e.to_string()))?;
-    if let Some(axis) = str_(p, "flip") {
-        st.wcs = flipped_wcs(s, &st, axis, cmd)?;
+    if let Some(axis) = flip_param(p, cmd)? {
+        st.wcs = flipped_wcs(s, &st, &axis, cmd)?;
     }
     place_origin(s, &mut st, p, cmd)?;
     let out = setup_json(s, &st);
@@ -798,6 +798,16 @@ fn place_origin(s: &Session, st: &mut Setup, p: &Value, cmd: &str) -> Result<()>
     }
     st.wcs.origin = world;
     Ok(())
+}
+
+/// The `flip` parameter: the axis a setup is turned over about, or none. Anything but a name
+/// (`true`, a number) is refused: it was taken as no flip at all.
+fn flip_param(p: &Value, cmd: &str) -> Result<Option<String>> {
+    match p.get("flip") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(axis)) => Ok(Some(axis.clone())),
+        Some(_) => Err(bad(cmd, "`flip` names the axis the setup is turned over about: `x` or `y`")),
+    }
 }
 
 /// `wcs` turned over about its own `x` or `y` axis, with the origin at the turned-over stock's
