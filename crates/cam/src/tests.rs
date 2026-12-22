@@ -607,6 +607,64 @@ fn guarded_ramps_clear_the_stock_along_their_track_and_helix_entries_are_checked
 }
 
 #[test]
+fn a_link_over_tall_stock_goes_no_higher_than_a_retract() {
+    // A slot at z = -8 in a 15 mm block, then a link across stock standing up to z = 0. With
+    // the retract height at 0.5 a lift to 1 mm over the stock would pass it: the tool retracts and
+    // crosses at the rapid rate. With it at 5, the lift is the lower of the two and stays.
+    use crate::linking::{Linker, Linking, guard_links_and_entries};
+    use crate::toolpath::Move;
+    let tool = flat(8.0);
+    let shape = StockShape::Box { min: Vec3::new(0.0, 0.0, -15.0), max: Vec3::new(40.0, 20.0, 0.0) };
+    let crossing = |retract: f64, clearance: f64| {
+        let mut tp = Toolpath::new();
+        tp.rapid(Vec3::new(-6.0, 5.0, 5.0)).unwrap();
+        tp.push(Move::new(MoveKind::Plunge, Vec3::new(-6.0, 5.0, -8.0), 300.0)).unwrap();
+        tp.cut(Vec3::new(20.0, 5.0, -8.0), 1000.0).unwrap();
+        tp.push(Move::new(MoveKind::Link, Vec3::new(20.0, 15.0, -8.0), 1000.0)).unwrap();
+        tp.cut(Vec3::new(10.0, 15.0, -8.0), 1000.0).unwrap();
+        let mut h = heights(0.0, -15.0);
+        (h.retract, h.clearance) = (retract, clearance);
+        let lk = Linker { tool: &tool, heights: h, linking: Linking::default(), tolerance: 0.01 };
+        let g = guard_links_and_entries(&mut tp, &lk, &mut StockMap::new(&shape, 0.5).unwrap(), 3.0).unwrap();
+        assert_eq!((g.links_lifted, g.entries_ramped), (1, 1), "{g:?}");
+        let mut stock = StockMap::new(&shape, 0.25).unwrap();
+        let rep = simulate(&mut stock, &tool, &tp, None, None, None, None, 0.05).unwrap();
+        assert_eq!(rep.rapid_collisions, 0, "{rep:?}");
+        let over = tp.moves.iter().skip(3).find(|m| m.to.y == 15.0).copied().unwrap();
+        (over.kind, over.to.z)
+    };
+    assert_eq!(crossing(0.5, 10.0), (MoveKind::Rapid, 0.5));
+    // With the retract height in the stock, the lift stays.
+    let (kind, z) = crossing(-0.5, 10.0);
+    assert!(kind == MoveKind::Link && close(z, 1.0, 0.01), "{kind:?} at {z}");
+    let (kind, z) = crossing(5.0, 10.0);
+    assert!(kind == MoveKind::Link && close(z, 1.0, 0.01), "{kind:?} at {z}");
+}
+
+#[test]
+fn a_tilted_move_is_checked_along_its_length() {
+    // The tool held along +x beside a post: a long link passes the post half way, with both
+    // ends clear of it. The shank is 10 to 60 mm from the tip, the post 6 mm wide at x 20..30.
+    use crate::toolpath::Move;
+    let mesh = DropMesh::new(&box_mesh(Vec3::new(20.0, -3.0, 0.0), Vec3::new(30.0, 3.0, 40.0)));
+    let shape = StockShape::Box { min: Vec3::new(-10.0, -50.0, 0.0), max: Vec3::new(40.0, 50.0, 40.0) };
+    let mut tool = flat(6.0);
+    (tool.flute_length, tool.overall_length) = (10.0, 60.0);
+    let (x, turned) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.8, 0.6, 0.0));
+    let run = |z: f64, first: Vec3| {
+        let mut tp = Toolpath::new();
+        tp.push(Move::new(MoveKind::Link, Vec3::new(0.0, -40.0, z), 1000.0).with_axis(first)).unwrap();
+        tp.push(Move::new(MoveKind::Link, Vec3::new(0.0, 40.0, z), 1000.0).with_axis(x)).unwrap();
+        simulate(&mut StockMap::new(&shape, 1.0).unwrap(), &tool, &tp, None, None, Some(&mesh), None, 0.05).unwrap().shank_collisions
+    };
+    assert_eq!(run(20.0, x), 1, "through the post");
+    assert_eq!(run(43.0, x), 0, "touching its top");
+    assert_eq!(run(50.0, x), 0, "over it");
+    // A move that turns the tool is checked where it ends: the path between is the machine's.
+    assert_eq!(run(20.0, turned), 0);
+}
+
+#[test]
 fn adaptive_corner_rounding_keeps_square_corners_and_thin_necks() {
     // A square corner moves in by (√2 - 1) r when rounded: it keeps the full radius even at a
     // small load. A 2 mm neck between two areas would be dropped whole: that area is rounded

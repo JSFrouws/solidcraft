@@ -145,8 +145,12 @@ model along each 3-axis move, and `gouge_moves` counts those that take it more t
 (`gouge_move`, with the deepest move). Threads, traces and engravings go into the model on
 purpose and are left out, as are drills and chamfer tools. Every move, 3-axis or tilted,
 is checked for the shank (above the flutes) and the holder (above the overall length, when its
-diameter is set) meeting the model (`shank_collision`, `holder_collision`). A 3-axis move is
-checked every millimetre along it, and may touch a face by the tolerance. A shank no wider than
+diameter is set) meeting the model (`shank_collision`, `holder_collision`). A 3-axis move, or one
+with the tool held at one tilt, is checked every millimetre along it, and may touch a face by
+the tolerance; a move that turns the tool is checked where it ends. Rapids are checked too, so
+one rapid into the part can count both as a `rapid_collision` (it meets stock) and as a shank or
+holder collision (it meets the model): the counts are separate checks, not to be added up. A
+shank no wider than
 the flutes counts only where the top of the flutes is clear of the part, or where the shank is
 more than 0.5 mm in, so the flutes' own contact on a wall is not counted against it. During
 `cam.generate` the same stock is carried from operation to operation, so an operation with
