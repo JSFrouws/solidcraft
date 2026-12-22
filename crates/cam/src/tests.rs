@@ -1727,6 +1727,81 @@ fn zigzag_waterlines_finish_one_wall_before_the_next() {
     assert_eq!(rep.gouge_cells, 0, "{rep:?}");
 }
 
+/// Feed moves that run down a wall: cuts and links that fall more than `fall` and at least four
+/// times as far as they go sideways.
+fn feeds_down_walls(tp: &Toolpath, fall: f64) -> Vec<(Vec3, Vec3)> {
+    let mut at: Option<Vec3> = None;
+    let mut out = Vec::new();
+    for m in &tp.moves {
+        if let (Some(a), MoveKind::Cut | MoveKind::Link) = (at, m.kind)
+            && a.z - m.to.z > fall
+            && a.z - m.to.z > 4.0 * Vec2::new(a.x, a.y).dist(Vec2::new(m.to.x, m.to.y))
+        {
+            out.push((a, m.to));
+        }
+        at = Some(m.to);
+    }
+    out
+}
+
+#[test]
+fn waterlines_down_an_outer_wall_stay_whole_and_never_run_down_it_to_the_floor() {
+    // Around a part the boundary is the outline grown by the tool's radius: the very line the
+    // tool runs on against an outer wall. Points settled on the wall fell in and out of the
+    // boundary, each level broke into pieces (or was lost, with stock to leave), and each piece
+    // was joined to the next by a link that ran down the wall to the floor and back up.
+    use crate::boundary::{Containment, Plan, Source};
+    use crate::ops::Direction;
+    let mesh = DropMesh::new(&box_mesh(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 20.0, 10.0)));
+    for tool in [ball(6.0), flat(6.0)] {
+        for (source, leave) in [(Source::Part, 0.0), (Source::Part, 0.1), (Source::Stock, 0.0)] {
+            for direction in [Direction::Both, Direction::Climb] {
+                let mut ctx = ctx_3d(&tool, &mesh, heights(10.0, 0.0));
+                ctx.tolerance = 0.03;
+                ctx.boundary = Plan::fixed(source, Containment::Outside);
+                ctx.stock_to_leave_radial = leave;
+                ctx.stock_to_leave_axial = leave;
+                let what = format!("{} {source:?} {direction:?}, {leave} mm to leave", tool.name);
+                let o = op(OpKind::Contour3d { stepdown: 1.0, direction, slope_min_deg: 0.0, slope_max_deg: 90.0, flat_area_detection: false });
+                let (tp, _) = generate(&o, &ctx).unwrap();
+                let down = feeds_down_walls(&tp, 1.6);
+                assert!(down.is_empty(), "{what}: {} feed moves down the wall, the first {:?}", down.len(), down.first());
+                let (retracts, _) = rapid_stats(&tp);
+                assert!(retracts <= 2, "{what}: {retracts} retracts");
+                // Every level goes all the way round: four sides and four quarter circles.
+                let round = 80.0 + std::f64::consts::TAU * (tool.radius() + leave);
+                for level in 1..=6 {
+                    let z = f64::from(level);
+                    let length: f64 = cutting_runs(&tp)
+                        .iter()
+                        .flat_map(|r| r.windows(2))
+                        .filter(|w| (w[0].z - z).abs() < 1e-6 && (w[1].z - z).abs() < 1e-6)
+                        .map(|w| w[0].dist(w[1]))
+                        .sum();
+                    assert!((length - round).abs() < 0.03 * round, "{what}: {length:.1} mm cut at z {z}, {round:.1} mm round the box");
+                }
+                let (into_part, _, at) = deepest_cut_into(&tp, &tool, &mesh, &[], 0.06);
+                assert!(into_part <= 0.1, "{what}: the tool goes {into_part} mm into the part at {at:?}");
+            }
+        }
+        // Steep and Shallow runs the same waterlines.
+        let mut ctx = ctx_3d(&tool, &mesh, heights(10.0, 0.0));
+        ctx.tolerance = 0.03;
+        ctx.boundary = Plan::fixed(Source::Part, Containment::Outside);
+        let o = op(OpKind::SteepShallow {
+            threshold_deg: 40.0,
+            steep_stepdown: 1.0,
+            shallow_stepover: 1.0,
+            angle_deg: 0.0,
+            steep_first: true,
+            steep_direction: Direction::Both,
+        });
+        let (tp, _) = generate(&o, &ctx).unwrap();
+        let down = feeds_down_walls(&tp, 1.6);
+        assert!(down.is_empty(), "{} steep and shallow: {} feed moves down the wall, the first {:?}", tool.name, down.len(), down.first());
+    }
+}
+
 /// Four bosses of different heights on a plate: three boxes and a half sphere, `gap` apart.
 fn bosses_mesh(gap: f64) -> Mesh {
     let w = 20.0;

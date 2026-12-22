@@ -64,6 +64,9 @@ fn linker<'a>(op: &Operation, ctx: &'a Context) -> Linker<'a> {
 /// boundary (`f64::INFINITY`), so regions extracted from it close along the boundary.
 struct Surface {
     boundary: Vec<Poly>,
+    /// Where the waterlines may run, and what the map covers: the boundary, or a little more
+    /// around the part ([`Surface::build_for_walls`]).
+    reach: Vec<Poly>,
     map: HeightMap,
     floor: f64,
     /// The slope of the CL surface per grid cell, smoothed over `slope_sigma` (built on first
@@ -79,10 +82,39 @@ const BLOCKED: f64 = f64::INFINITY;
 /// degrees) is a cliff, a wall the tool runs down, and is kept out of the slope smoothing.
 const CLIFF_RISE: f64 = 3.0;
 
+/// How far past an outer wall the waterlines' region reaches, in map cells: a settled point
+/// moves up to two, its grid cell's corners are one more away, and the part's outline is known
+/// to about one.
+const WALL_REACH_CELLS: f64 = 4.0;
+
 impl Surface {
     fn build(ctx: &Context, tool: &crate::tool::Tool) -> Result<Surface> {
         let boundary = ctx.boundary()?;
-        let b = polyline::bounds_of(&boundary);
+        Self::build_within(ctx, tool, boundary.clone(), boundary)
+    }
+
+    /// The surface for operations that run waterlines. A boundary that is the part's outline
+    /// grown by the tool's radius runs exactly where the tool stands against an outer wall (and
+    /// with stock to leave, short of it). There a level's contour goes in and out of the
+    /// boundary, or of the map's blocked cells, from point to point, and falls apart into
+    /// hundreds of pieces. The waterlines and the map reach past the wall by the stock to leave
+    /// and a few cells, so the contour stays whole; the other passes keep to the boundary.
+    fn build_for_walls(ctx: &Context, tool: &crate::tool::Tool) -> Result<Surface> {
+        use crate::boundary::{Containment, Source};
+        let boundary = ctx.boundary()?;
+        let plan = &ctx.boundary;
+        let around_part = plan.source == Source::Part && plan.containment == Containment::Outside && plan.offset >= 0.0;
+        let reach = if around_part {
+            let cell = ctx.cell_for(&polyline::bounds_of(&boundary));
+            offset::offset_set(&boundary, ctx.stock_to_leave_radial.max(0.0) + cell * WALL_REACH_CELLS, ctx.tolerance)?
+        } else {
+            boundary.clone()
+        };
+        Self::build_within(ctx, tool, boundary, reach)
+    }
+
+    fn build_within(ctx: &Context, tool: &crate::tool::Tool, boundary: Vec<Poly>, reach: Vec<Poly>) -> Result<Surface> {
+        let b = polyline::bounds_of(&reach);
         let floor = ctx.heights.bottom.min(ctx.model_z().0) - 1.0;
         let cell = ctx.cell_for(&b);
         let bounds = b.inflated(cell * 2.0);
@@ -90,13 +122,13 @@ impl Surface {
         let (nx, ny) = (map.nx, map.ny);
         map.fill(|i, j, p, z| {
             let border = i == 0 || j == 0 || i + 1 == nx || j + 1 == ny;
-            if border || !polyline::set_contains(&boundary, p) { BLOCKED } else { z }
+            if border || !polyline::set_contains(&reach, p) { BLOCKED } else { z }
         });
         // The slope is smoothed over a fifth of the tool radius: grid noise of a few tenths of a
         // degree otherwise moves a slope limit's line by millimetres where the slope changes
         // slowly, and passes on either side of the limit stop on different lines.
         let slope_sigma = (ctx.tool.radius() * 0.2).max(map.cell * 2.0);
-        Ok(Surface { boundary, map, floor, slope: std::sync::OnceLock::new(), slope_sigma })
+        Ok(Surface { boundary, reach, map, floor, slope: std::sync::OnceLock::new(), slope_sigma })
     }
 
     /// Slope of the CL surface at `p`, degrees from horizontal: the smoothed slope field,
@@ -660,6 +692,19 @@ fn morph(op: &Operation, ctx: &Context, stepover: f64, direction: Direction) -> 
 /// Samples a 2D polyline onto the surface: exact drops at `step` spacing, clamped to the
 /// bottom height and simplified to the tolerance.
 fn drop_polyline(ctx: &Context, surf: &Surface, tool: &crate::tool::Tool, pts: &[Vec2], step: f64, slope: Option<(f64, f64)>) -> Vec<Vec<Vec3>> {
+    drop_polyline_within(ctx, surf, &surf.boundary, tool, pts, step, slope)
+}
+
+/// [`drop_polyline`], kept inside the region `within` instead of the boundary.
+fn drop_polyline_within(
+    ctx: &Context,
+    surf: &Surface,
+    within: &[Poly],
+    tool: &crate::tool::Tool,
+    pts: &[Vec2],
+    step: f64,
+    slope: Option<(f64, f64)>,
+) -> Vec<Vec<Vec3>> {
     let bottom = ctx.heights.bottom;
     let top = ctx.heights.top;
     let mut dense: Vec<Vec2> = Vec::new();
@@ -691,7 +736,7 @@ fn drop_polyline(ctx: &Context, surf: &Surface, tool: &crate::tool::Tool, pts: &
         let (Some(&a), b) = (dropped.last(), drop_at(w[1])) else { continue };
         refine_span(&drop_at, a, b, ctx.tolerance, 16, &mut dropped);
     }
-    let in_bounds = |p: &Vec3| polyline::set_contains(&surf.boundary, Vec2::new(p.x, p.y));
+    let in_bounds = |p: &Vec3| polyline::set_contains(within, Vec2::new(p.x, p.y));
     split_where(&dropped, in_bounds, |p| slope_margin(surf, slope, p))
         .0
         .into_iter()
@@ -794,15 +839,20 @@ fn run_surface_passes(
         let Some(&start) = pass.points.first() else { continue };
         let linked = match tp.last_position() {
             Some(cur) if cur.z < ctx.heights.retract && Vec2::new(cur.x, cur.y).dist(Vec2::new(start.x, start.y)) <= stay_down => {
-                // Link along the surface.
+                // Link along the surface, never below the lower of its two ends: beside a wall
+                // the surface under the tool is the floor, and the link would run down the wall
+                // to it and back up.
+                let lowest = cur.z.min(start.z);
                 let a = Vec2::new(cur.x, cur.y);
                 let b = Vec2::new(start.x, start.y);
-                let link = drop_polyline(ctx, surf, tool, &[a, b], sample_step(ctx), None);
-                if link.len() == 1 {
-                    for p in link[0].iter().skip(1) {
+                if steps_down_clear(ctx, surf, cur, start) {
+                    tp.push(crate::toolpath::Move::new(crate::toolpath::MoveKind::Link, start, f.cutting))?;
+                    true
+                } else if let [link] = drop_polyline_within(ctx, surf, &surf.reach, tool, &[a, b], sample_step(ctx), None).as_slice() {
+                    for p in link.iter().skip(1) {
                         tp.push(crate::toolpath::Move::new(
                             crate::toolpath::MoveKind::Link,
-                            Vec3::new(p.x, p.y, p.z + ctx.stock_to_leave_axial.max(0.0)),
+                            Vec3::new(p.x, p.y, (p.z + ctx.stock_to_leave_axial.max(0.0)).max(lowest)),
                             f.cutting,
                         ))?;
                     }
@@ -831,6 +881,25 @@ fn run_surface_passes(
         }
     }
     Ok(())
+}
+
+/// Whether the straight move from `a` to `b` steps down a wall (steeper than 45 degrees) and
+/// stays out of the part, to within the tolerance the passes themselves keep. Two levels of a
+/// wall meet the tool on the same line, and the short move between them grazes the wall by a
+/// few hundredths of a millimetre: dropped exactly, it would climb over the wall and back down.
+fn steps_down_clear(ctx: &Context, surf: &Surface, a: Vec3, b: Vec3) -> bool {
+    let (a2, b2) = (Vec2::new(a.x, a.y), Vec2::new(b.x, b.y));
+    let d = a2.dist(b2);
+    if a.z - b.z <= d {
+        return false;
+    }
+    let slim = super::grow_tool(ctx.tool, ctx.stock_to_leave_radial - ctx.tolerance);
+    let n = (d / sample_step(ctx)).ceil().clamp(4.0, 1000.0) as usize;
+    (0..=n).all(|k| {
+        let t = k as f64 / n as f64;
+        let p = a2.lerp(b2, t);
+        polyline::set_contains(&surf.reach, p) && ctx.drop(&slim, p, surf.floor).is_none_or(|c| c.z <= a.z + (b.z - a.z) * t + ctx.tolerance)
+    })
 }
 
 /// Orders waterline passes so each starts at the end nearest to where the last one finished:
@@ -997,7 +1066,7 @@ fn waterline(
     let surf = match surface {
         Some(s) => s,
         None => {
-            built = Surface::build(ctx, &vtool)?;
+            built = Surface::build_for_walls(ctx, &vtool)?;
             &built
         }
     };
@@ -1024,7 +1093,7 @@ fn waterline(
             if let Some(first) = pts.first().copied() {
                 pts.push(first);
             }
-            let keep = |p: &Vec3| polyline::set_contains(&surf.boundary, Vec2::new(p.x, p.y)) && !surf.near_blocked(Vec2::new(p.x, p.y));
+            let keep = |p: &Vec3| polyline::set_contains(&surf.reach, Vec2::new(p.x, p.y)) && !surf.near_blocked(Vec2::new(p.x, p.y));
             let (pieces, whole) = split_where(&pts, keep, |p| slope_margin(surf, slope_opt, p));
             for piece in pieces {
                 let simplified = simplify3(&piece, ctx.tolerance);
@@ -1209,7 +1278,7 @@ pub(crate) fn scallop_with(op: &Operation, ctx: &Context, stepover: f64, directi
     // comes to read it, Scallop needs a real map here.
     let map = HeightMap { origin: b.min, cell: 1.0, nx: 1, ny: 1, z: vec![BLOCKED] };
     let slope_sigma = (tool.radius() * 0.2).max(map.cell * 2.0);
-    let surf = Surface { boundary: held, map, floor, slope: std::sync::OnceLock::new(), slope_sigma };
+    let surf = Surface { reach: held.clone(), boundary: held, map, floor, slope: std::sync::OnceLock::new(), slope_sigma };
     let mut passes: Vec<Pass> = Vec::new();
     let mut last: Option<Vec2> = None;
     for (level, i) in rings.order() {
@@ -1747,7 +1816,8 @@ fn project(op: &Operation, ctx: &Context) -> Result<(Toolpath, Notice)> {
     let floor = ctx.heights.bottom.min(ctx.model_z().0) - 1.0;
     let map = HeightMap::new(b, ctx.cell_for(&b), floor)?;
     let slope_sigma = (ctx.tool.radius() * 0.2).max(map.cell * 2.0);
-    let surf = Surface { boundary: vec![polyline::rect(b.min, b.max)], map, floor, slope: std::sync::OnceLock::new(), slope_sigma };
+    let area = vec![polyline::rect(b.min, b.max)];
+    let surf = Surface { reach: area.clone(), boundary: area, map, floor, slope: std::sync::OnceLock::new(), slope_sigma };
     let step = sample_step(ctx);
     let mut passes: Vec<Pass> = Vec::new();
     for l in &ctx.geometry.loops {
@@ -1838,7 +1908,7 @@ fn steep_shallow(
 ) -> Result<(Toolpath, Notice)> {
     let vtool = ctx.virtual_tool();
     let threshold = if threshold_deg > 0.0 { threshold_deg } else { 45.0 };
-    let surf = Surface::build(ctx, &vtool)?;
+    let surf = Surface::build_for_walls(ctx, &vtool)?;
     let steep = || waterline(op, ctx, steep_stepdown, steep_direction, (threshold, 90.0), true, Some(&surf));
     let shallow = || parallel(op, ctx, shallow_stepover, angle_deg, Direction::Both, (0.0, threshold), Some(&surf));
     let (first, second) = if steep_first { (steep()?, shallow()?) } else { (shallow()?, steep()?) };
