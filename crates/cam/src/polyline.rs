@@ -459,6 +459,26 @@ impl SegmentGrid {
         best
     }
 
+    /// Whether an edge lies within `d` of `q`. Looks only at the cells that near, so a point
+    /// far from every edge costs nothing (where [`Self::distance`] searches the whole grid).
+    pub fn within(&self, q: Vec2, d: f64) -> bool {
+        let reach = Vec2::new(d, d);
+        let (lo, hi) = (q - reach, q + reach);
+        let max = self.origin + Vec2::new(self.cell * self.nx as f64, self.cell * self.ny as f64);
+        if self.segs.is_empty() || hi.x < self.origin.x || hi.y < self.origin.y || lo.x > max.x || lo.y > max.y {
+            return false;
+        }
+        let (i0, j0) = Self::index_of(self.origin, self.cell, self.nx, self.ny, lo);
+        let (i1, j1) = Self::index_of(self.origin, self.cell, self.nx, self.ny, hi);
+        (j0..=j1).any(|j| {
+            (i0..=i1).any(|i| {
+                self.cells
+                    .get(j * self.nx + i)
+                    .is_some_and(|cell| cell.iter().any(|&k| self.segs.get(k as usize).is_some_and(|(a, b)| point_segment(q, *a, *b).0 <= d)))
+            })
+        })
+    }
+
     /// How far `q` lies outside the grid (0 inside), which loosens the ring bound.
     fn outside_distance(&self, q: Vec2) -> f64 {
         let maxx = self.origin.x + self.cell * self.nx as f64;

@@ -172,6 +172,7 @@ fn block_is_faced_roughed_profiled_and_drilled() {
     // Simulation: no gouges, no rapids through stock, most of the stock around the part gone.
     let sim = run(&mut s, "cam.simulate", json!({"setup": setup}));
     assert_eq!(sim["total"]["gouge_cells"], 0, "{}", sim["notice"]);
+    assert_eq!(sim["total"]["gouge_moves"], 0, "{}", sim["notice"]);
     assert_eq!(sim["total"]["rapid_collisions"], 0, "{}", sim["notice"]);
     assert!(sim["total"]["removed_volume_mm3"].as_f64().unwrap() > 1500.0, "{}", sim["notice"]);
     assert_eq!(sim["notice"]["status"], "ok", "{}", sim["notice"]);
@@ -840,6 +841,7 @@ fn tabs_go_where_the_part_meets_the_contour() {
         let n = run(&mut s, "cam.notices", json!({}));
         let sim = run(&mut s, "cam.simulate", json!({"setup": setup}));
         assert_eq!(sim["total"]["gouge_cells"], 0, "boss {boss}, within heights {within_heights}: {}", sim["notice"]);
+        assert_eq!(sim["total"]["gouge_moves"], 0, "boss {boss}, within heights {within_heights}: {}", sim["notice"]);
         n["notices"].as_array().unwrap().iter().find(|o| o["operation"] == op).cloned().unwrap()
     };
     let block = tabs(false, false);
@@ -866,6 +868,7 @@ fn a_waterline_inside_the_parts_outline_does_not_gouge_along_the_boundary() {
     run(&mut s, "cam.generate", json!({}));
     let sim = run(&mut s, "cam.simulate", json!({"setup": setup}));
     assert_eq!(sim["total"]["gouge_cells"], 0, "{}", sim["notice"]);
+    assert_eq!(sim["total"]["gouge_moves"], 0, "{}", sim["notice"]);
 }
 
 #[test]
@@ -1196,6 +1199,9 @@ fn a_second_setup_turns_the_part_over_and_starts_from_what_the_first_left() {
     run(&mut s, "cam.operation.pocket3d", json!({"setup": top_id, "tool": small, "stepover": 1.5, "stepdown": 3}));
     // The bottom: turned over about x, its stock what the top setup leaves (the default for a
     // later setup), its origin at the turned-over stock's front-left top corner.
+    // `flip: true` names no axis: refused, not silently machined from the top again.
+    let e = fails(&mut s, "cam.setup.create", json!({"name": "Bottom", "flip": true}));
+    assert!(e.contains("`x` or `y`"), "{e}");
     let bottom = run(&mut s, "cam.setup.create", json!({"name": "Bottom", "flip": "x"}));
     let bottom_id = bottom["id"].as_u64().unwrap();
     assert_eq!(bottom["stock"]["mode"], "from_setup");
@@ -1702,4 +1708,38 @@ fn face_with_no_heights_stops_at_the_model_top() {
     assert_eq!(adaptive["heights"]["bottom"], json!({"from": "model_top", "offset": 0.0}), "an explicit bottom is kept: {adaptive}");
     let face = run(&mut s, "cam.operation.set", json!({"operation": id, "type": "face"}));
     assert_eq!(face["heights"]["bottom"], json!({"from": "model_top", "offset": 0.0}), "{face}");
+}
+
+#[test]
+fn a_bore_of_holes_of_different_sizes_bores_each_to_its_own_size() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 10, "body_name": "Part"}));
+    run(&mut s, "solid.hole", json!({"position": [15, 15, 10], "diameter": 8, "depth": 10}));
+    run(&mut s, "solid.hole", json!({"position": [40, 15, 10], "diameter": 16, "depth": 10}));
+    let setup = run(&mut s, "cam.setup.create", json!({}))["id"].as_u64().unwrap();
+    let tool = run(&mut s, "cam.tool.add", json!({"name": "4 mm", "kind": "flat", "diameter": 4, "flute_length": 20}))["id"].as_u64().unwrap();
+    run(
+        &mut s,
+        "cam.operation.add",
+        json!({"setup": setup, "type": "bore", "tool": tool, "geometry": {"source": "faces", "points": [[19, 15, 5], [48, 15, 5]]}}),
+    );
+    run(&mut s, "cam.generate", json!({"setup": setup}));
+    let sim = run(&mut s, "cam.simulate", json!({"setup": setup}));
+    assert!(!sim.to_string().contains("below the model"), "each hole bored to its own size, none oversize: {sim}");
+    // Picked with Holes (the clicks on each hole's wall), small hole first: the small one is not
+    // bored to the big one's size.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 10, "body_name": "Part"}));
+    run(&mut s, "solid.hole", json!({"position": [15, 15, 10], "diameter": 8, "depth": 10}));
+    run(&mut s, "solid.hole", json!({"position": [40, 15, 10], "diameter": 16, "depth": 10}));
+    let setup = run(&mut s, "cam.setup.create", json!({}))["id"].as_u64().unwrap();
+    let tool = run(&mut s, "cam.tool.add", json!({"name": "4 mm", "kind": "flat", "diameter": 4, "flute_length": 20}))["id"].as_u64().unwrap();
+    run(
+        &mut s,
+        "cam.operation.add",
+        json!({"setup": setup, "type": "bore", "tool": tool, "geometry": {"source": "holes", "points": [[19, 15, 5], [48, 15, 5]]}}),
+    );
+    run(&mut s, "cam.generate", json!({"setup": setup}));
+    let sim = run(&mut s, "cam.simulate", json!({"setup": setup}));
+    assert!(!sim.to_string().contains("below the model"), "holes picked one by one keep their own sizes: {sim}");
 }

@@ -683,6 +683,13 @@ impl OpKind {
         }
     }
 
+    /// Whether the operation cuts into the model on purpose, with any tool: a thread past the
+    /// hole's modelled wall, a trace or an engraving below the surface along a sketch's curves.
+    /// The simulation's check along the moves ([`crate::simulate::move_gouges`]) leaves these out.
+    pub fn cuts_into_model(&self) -> bool {
+        matches!(self, OpKind::Thread { .. } | OpKind::Trace { .. } | OpKind::Engrave { .. })
+    }
+
     /// Whether the operation reads the model's surface (needs meshes).
     pub fn needs_model(&self) -> bool {
         !matches!(
@@ -721,6 +728,9 @@ pub struct ResolvedGeometry {
     /// Hole positions (top centre) and diameter.
     pub holes: Vec<Vec3>,
     pub hole_diameter: f64,
+    /// Each hole's own diameter, in the order of `holes`, when holes of different sizes were
+    /// picked (empty: every hole is `hole_diameter`).
+    pub hole_diameters: Vec<f64>,
     /// Chains for swarf and rails for flow (3D, operation frame).
     pub chain_a: Vec<Vec3>,
     pub chain_b: Vec<Vec3>,

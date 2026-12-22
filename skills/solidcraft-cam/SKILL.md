@@ -98,8 +98,8 @@ top two and why; their fixtures and priorities decide a close call.
   `cam.setup.set` / `cam.machine.set` clear all the setup's operations, `cam.tool.set` those
   using the tool (renames keep them). `cam.operation.move {operation, setup}`
   moves it to another setup.
-- **Check for gouges**: `cam.simulate` reports `gouge_cells` per operation; the visual
-  simulation draws them red on the stock. Any gouge is a wrong cut: fix it before posting.
+- **Check for gouges**: `cam.simulate` reports `gouge_cells` and `gouge_moves` per operation; the visual
+  simulation draws the cells red on the stock. Any gouge is a wrong cut: fix it before posting.
 - Leave a parameter at 0 for its default. `direction: both` zigzags without retracts.
 - **Change** an operation or a tool by setting its JSON directly: `cam.operation.set
   {operation, …}` or `cam.tool.set {tool, …}` with only the keys to change (a new `type` starts
@@ -111,7 +111,7 @@ top two and why; their fixtures and priorities decide a close call.
 - `cam.generate {setup}`: every operation `status` must be `ok`; `no_toolpath`, `tool_too_large`
   and `tool_too_short` say what to change. Check `values.time_s` and `cutting_length_mm`
   against expectations (a pocket's area ÷ stepover gives the order of its path length).
-- `cam.simulate {setup}`: `gouge_cells` and `rapid_collisions` must be 0; `rest_volume_mm3`
+- `cam.simulate {setup}`: `gouge_cells`, `gouge_moves` and `rapid_collisions` must be 0; `rest_volume_mm3`
   is what finishing has left to do (a roughing-only program leaves `stock_to_leave` plus the
   corner fillets of the tool radius).
 - Look: `cam.simulate.show {setup, progress: 1}` then `screenshot {"source":"model"}`; step

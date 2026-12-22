@@ -1128,7 +1128,7 @@ fn bore(op: &Operation, ctx: &Context, pitch: f64, direction: Direction) -> Resu
     }
     let r = d * 0.5 - tool.radius() - ctx.stock_to_leave_radial;
     let mut notice = Notice::default();
-    if r <= 0.0 {
+    if r <= 0.0 && ctx.geometry.hole_diameters.is_empty() {
         notice.issue(
             Issue::error("tool_too_large", format!("a {:.2} mm tool cannot bore a {:.2} mm hole", tool.diameter, d))
                 .parameter("tool", tool.id)
@@ -1142,7 +1142,20 @@ fn bore(op: &Operation, ctx: &Context, pitch: f64, direction: Direction) -> Resu
     let f = &tool.feeds;
     let bottom = ctx.heights.bottom + ctx.stock_to_leave_axial;
     let ccw = direction != Direction::Conventional;
-    for h in holes {
+    let mut radii = Vec::with_capacity(holes.len());
+    for (i, h) in holes.iter().enumerate() {
+        // Each hole is bored to its own size when holes of different sizes were picked.
+        let d = ctx.geometry.hole_diameters.get(i).copied().filter(|d| *d > 0.0).unwrap_or(d);
+        let r = d * 0.5 - tool.radius() - ctx.stock_to_leave_radial;
+        if r <= 0.0 {
+            notice.issue(
+                Issue::error("tool_too_large", format!("a {:.2} mm tool cannot bore a {:.2} mm hole", tool.diameter, d))
+                    .parameter("tool", tool.id)
+                    .limit(r3(d)),
+            );
+            continue;
+        }
+        radii.push(r);
         let c = Vec2::new(h.x, h.y);
         let top = ctx.heights.top;
         let depth = top - bottom;
@@ -1172,7 +1185,7 @@ fn bore(op: &Operation, ctx: &Context, pitch: f64, direction: Direction) -> Resu
     }
     lk.retract_clearance(&mut tp)?;
     notice.value("holes", holes.len());
-    notice.value("helix_radius_mm", r3(r));
+    notice.value("helix_radius_mm", r3(radii.iter().copied().fold(r, f64::max)));
     Ok((tp, notice))
 }
 
