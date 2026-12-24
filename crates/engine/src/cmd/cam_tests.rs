@@ -1866,3 +1866,44 @@ fn a_verified_part_says_what_was_left_on_purpose_and_what_was_not_checked() {
         fails(&mut s, "cam.verify", bad);
     }
 }
+
+#[test]
+fn the_undercut_warning_leaves_ordinary_parts_alone() {
+    let hidden = |s: &mut Session| {
+        let setup = run(s, "cam.setup.create", json!({"name": "Top"}))["id"].clone();
+        let sim = run(s, "cam.simulate", json!({"setup": setup}));
+        let warned = sim["notice"]["issues"].as_array().is_some_and(|l| l.iter().any(|i| i["code"] == "undercut"));
+        (sim["notice"]["values"]["hidden_area_mm2"].as_f64().unwrap_or(0.0), warned)
+    };
+    // A plate with a round boss, a bore through it, a fillet on top and one at the foot.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 8, "corner": [-30, -30, 0], "body_name": "Part"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 22, "height": 20, "base": [0, 0, 8], "operation": "join", "targets": ["Part"]}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 8, "height": 40, "base": [0, 0, -5], "operation": "cut", "targets": ["Part"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[11, 0, 28]], "radius": 2, "body": "Part"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[11, 0, 8]], "radius": 3, "body": "Part"}));
+    let boss = hidden(&mut s);
+    // A shaft lying on its side: hidden only below its widest line, which faces down.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 40, "height": 80, "axis": [1, 0, 0], "body_name": "Shaft"}));
+    let shaft = hidden(&mut s);
+    // Two boxes stacked as separate bodies: the face they share is inside the part.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "body_name": "Low"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [10, 10, 10], "operation": "new", "body_name": "High"}));
+    let stacked = hidden(&mut s);
+    // A hole through from the side: its lower half is hidden.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"diameter": 8, "height": 50, "base": [-5, 15, 10], "axis": [1, 0, 0], "operation": "cut", "targets": ["Block"]}),
+    );
+    let drilled = hidden(&mut s);
+    let all = format!("boss {boss:?}, shaft {shaft:?}, stacked {stacked:?}, drilled {drilled:?}");
+    for (area, warned) in [boss, shaft, stacked] {
+        assert!(area < 1.0 && !warned, "{all}");
+    }
+    assert!((drilled.0 - std::f64::consts::PI * 4.0 * 40.0).abs() < 60.0 && drilled.1, "{all}");
+}

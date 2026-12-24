@@ -927,15 +927,42 @@ pub fn uncut(stock: &StockMap, start: &[f64], model: &HeightMap, tol: f64) -> (f
     (cells as f64 * stock.map.cell * stock.map.cell, at)
 }
 
+/// Whether `p` is inside the solids of `model`: straight up from it, more surfaces facing up
+/// (the ray leaves a solid) than facing down (it enters one). Solids may touch or overlap.
+fn inside(model: &DropMesh, p: Vec3) -> bool {
+    let mut leaves = 0i64;
+    model.bvh.visit(
+        |b| b.min.x <= p.x && p.x <= b.max.x && b.min.y <= p.y && p.y <= b.max.y && b.max.z >= p.z,
+        |k| {
+            let (Some(t), Some(n)) = (model.tris.get(k as usize), model.normals.get(k as usize)) else { return };
+            // Which edges a line along +x from the point crosses, each edge taken the same way
+            // round in both its triangles: a point on a shared edge is in exactly one of them.
+            let crossings = [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])].into_iter().filter(|(a, b)| {
+                let (a, b) = if (a.y, a.x) <= (b.y, b.x) { (a, b) } else { (b, a) };
+                (a.y > p.y) != (b.y > p.y) && p.x < a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y)
+            });
+            if crossings.count() % 2 == 1 && n.z != 0.0 {
+                let z = t[0].z - (n.x * (p.x - t[0].x) + n.y * (p.y - t[0].y)) / n.z;
+                if z > p.z {
+                    leaves += if n.z > 0.0 { 1 } else { -1 };
+                }
+            }
+        },
+    );
+    leaves > 0
+}
+
 /// Surface samples for [`hidden`] at most.
 const MAX_HIDDEN_SAMPLES: f64 = 400_000.0;
 
 /// The part's surface facing up or sideways (normal at most a little below horizontal) that
 /// has the part's own material straight above it, within `footprint` when given: where a tool
 /// along z cannot reach. Each triangle is sampled about every `spacing` mm (coarser on a big
-/// part); a sample counts when the topmost surface straight over it (from 2 µm out along its
-/// normal, so a wall is not under its own top) stands more than `tol` above it. Returns the area (mm²) and the sample under the most
-/// material.
+/// part); a sample counts when the topmost surface straight over it stands more than `tol`
+/// above it, seen from two places up to `tol` beside it (a wall is not under its own top, nor
+/// under the facets of the fillet above it, which do not quite line up), and the space just
+/// over it is air: a face another body stands on is inside the part, not under an overhang.
+/// Returns the area (mm²) and the sample under the most material.
 pub fn hidden(model: &DropMesh, footprint: Option<&Aabb2>, spacing: f64, tol: f64) -> (f64, Option<Vec3>) {
     let facing: Vec<usize> = (0..model.tris.len()).filter(|k| model.normals.get(*k).is_some_and(|n| n.z >= -0.05)).collect();
     let area = |t: &[Vec3; 3]| (t[1] - t[0]).cross(t[2] - t[0]).len() * 0.5;
@@ -948,10 +975,18 @@ pub fn hidden(model: &DropMesh, footprint: Option<&Aabb2>, spacing: f64, tol: f6
     let floor = model.bounds.min.z - 1.0;
     let found = crate::par::map(&facing, |k| {
         let (Some(t), Some(n)) = (model.tris.get(*k), model.normals.get(*k)) else { return (0.0, None) };
-        // Straight up from just beside the face, out along its normal: a wall's own top is not
-        // over it, and the step is too small to cross a crease onto a steeper face.
+        // Straight up from two places just beside the sample. Off a wall, both out along its
+        // normal: the small step does not cross a crease onto a steeper face, the large one
+        // clears the wall's own facets. Off a level face, one to either side, so a sample
+        // straight under the edge of what stands on the face does not count.
         let h = Vec2::new(n.x, n.y);
-        let side = if h.len() > 1e-9 { h * (2e-3 / h.len()) } else { Vec2::new(0.0, 0.0) };
+        let steps = if h.len() > 0.1 {
+            let out = h * (1.0 / h.len());
+            [out * 2e-3, out * tol.max(2e-3)]
+        } else {
+            let aside = Vec2::new(0.8, 0.6) * tol.max(2e-3);
+            [aside, aside * -1.0]
+        };
         let a = area(t);
         let longest = (t[1] - t[0]).len().max((t[2] - t[1]).len()).max((t[0] - t[2]).len());
         let m = (longest / spacing).ceil().clamp(1.0, 64.0) as usize;
@@ -973,9 +1008,10 @@ pub fn hidden(model: &DropMesh, footprint: Option<&Aabb2>, spacing: f64, tol: f6
                     if footprint.is_some_and(|f| !f.contains(Vec2::new(q.x, q.y))) {
                         continue;
                     }
-                    let Some(top) = model.drop_z(&needle, Vec2::new(q.x, q.y) + side, floor) else { continue };
-                    let cover = top.z - q.z;
-                    if cover > tol {
+                    let beside = steps.map(|s| Vec2::new(q.x, q.y) + s);
+                    let over = beside.map(|p| model.drop_z(&needle, p, floor).map_or(0.0, |top| top.z - q.z));
+                    let cover = over[0].min(over[1]);
+                    if cover > tol && !beside.iter().any(|p| inside(model, Vec3::new(p.x, p.y, q.z + tol))) {
                         hid += piece;
                         if deepest.is_none_or(|(c, _)| cover > c) {
                             deepest = Some((cover, q));

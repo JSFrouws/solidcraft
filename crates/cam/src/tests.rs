@@ -558,20 +558,27 @@ fn a_boundary_less_a_keep_out_keeps_its_own_edges() {
 
 #[test]
 fn shrinking_a_thin_wedge_never_loses_it() {
-    // The outline of a 60 mm wedge, 4 mm wide at its foot. Shrunk by 0.05, 0.08 or 0.15 mm the
-    // loop round the tip could not be stitched, and the whole wedge was gone: an empty result
-    // and no error, and Scallop's passes along the tip with it.
-    let wedge = crate::boundary::silhouette(&DropMesh::new(&thin_tip()), 0.01).unwrap();
-    let area = polyline::set_area(&wedge);
-    let perimeter: f64 = wedge.iter().map(|p| polyline::perimeter(p)).sum();
-    for d in [0.01, 0.03, 0.05, 0.08, 0.1, 0.15, 0.2, 0.3, 0.4] {
-        let shrunk = offset_set(&wedge, -d, 0.01).unwrap();
-        let kept = polyline::set_area(&shrunk);
-        assert!(kept >= area - perimeter * d * 1.02 - 0.01, "shrunk by {d}: {kept:.2} of {area:.2} mm² kept");
-        // The tip is narrower than 2d for its last 30 d mm: the shrunk wedge ends there.
-        let tip = polyline::bounds_of(&shrunk).max.x;
-        assert!(tip >= 60.0 - 30.0 * d - 1.0, "shrunk by {d}: ends at {tip:.2}");
+    // A 60 mm wedge, 4 mm wide at its foot. Of its outline as grids of several sizes see it, the
+    // loop round the tip could not be stitched at some steps, and the whole wedge was gone: an
+    // empty result and no error, and Scallop's passes along the tip with it.
+    let mut lost = 0;
+    for cell in [0.05, 0.1, 0.15, 0.25] {
+        let wedge = grid_wedge(cell);
+        let area = polyline::set_area(&wedge);
+        for d in [0.01, 0.03, 0.05, 0.08, 0.1, 0.15, 0.2, 0.3, 0.4] {
+            let unchecked = crate::offset::offset_unchecked(&wedge, -d, 0.01).unwrap();
+            lost += (polyline::set_area(&unchecked) < 1.0) as usize;
+            let shrunk = offset_set(&wedge, -d, 0.01).unwrap();
+            // The two long edges and the foot move in by d; the steps cost up to a cell more.
+            let kept = polyline::set_area(&shrunk);
+            assert!(kept >= area - 125.0 * (d + cell) - 0.01, "cell {cell}, shrunk by {d}: {kept:.2} of {area:.2} mm² kept");
+            // The tip is narrower than 2d for its last 30 d mm: the shrunk wedge ends there.
+            let tip = polyline::bounds_of(&shrunk).max.x;
+            assert!(tip >= 60.0 - 30.0 * (d + cell) - 1.0, "cell {cell}, shrunk by {d}: ends at {tip:.2}");
+        }
     }
+    // What this test is for: without the check these are lost.
+    assert!(lost >= 4, "{lost} shrinks lose the wedge without the check");
 }
 
 #[test]
@@ -4101,4 +4108,103 @@ fn a_part_turned_over_is_checked_from_both_sides() {
     let r = verify(&ops[..1], &stock, &Frame::IDENTITY, &bodies, 0.1, None, 1.0).unwrap();
     assert_eq!((r.regions.len(), r.regions[0].finding), (1, Finding::Untouched), "{:?}", r.regions);
     assert!(close(r.regions[0].max.z, 2.0, 1e-9) && close(r.regions[0].area_mm2, 1200.0, 1.0), "the underside: {:?}", r.regions);
+}
+
+#[test]
+fn horizontal_cuts_narrow_ledges_and_the_whole_of_a_nearly_flat_floor() {
+    let tool = flat(6.0);
+    let run = |m: &Mesh, top: f64| {
+        let mesh = DropMesh::new(m);
+        let ctx = ctx_3d(&tool, &mesh, heights(top, 0.0));
+        let (tp, notice) = generate(&op(OpKind::Horizontal { stepover: 2.0, direction: Default::default() }), &ctx).unwrap();
+        let cuts: Vec<Vec3> = tp.moves.iter().filter(|m| m.kind == MoveKind::Cut).map(|m| m.to).collect();
+        (cuts, notice)
+    };
+    // A ledge beside a wall, two to six cells of the map wide (0.2 mm here): a level that only
+    // crosses a slope makes a strip as narrow, but the ledge is level.
+    for width in [0.4, 0.8, 1.2] {
+        let part = merged(vec![
+            box_mesh(Vec3::new(-20.0, 0.0, -3.0), Vec3::new(20.0, 30.0, 0.0)),
+            box_mesh(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 30.0, 5.0)),
+            box_mesh(Vec3::new(width, 0.0, 5.0), Vec3::new(20.0, 30.0, 15.0)),
+        ]);
+        let (cuts, notice) = run(&part, 15.0);
+        let on: Vec<&Vec3> = cuts.iter().filter(|p| (p.z - 5.0).abs() < 0.05).collect();
+        let (lo, hi) = on.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.y), b.max(p.y)));
+        assert!(lo < 1.0 && hi > 29.0, "the {width} mm ledge is cut from y {lo} to {hi}: {:?}", notice.values);
+        // (Past the wall's ends the round tool may turn about its corners.)
+        let beside = on.iter().filter(|p| (0.0..=30.0).contains(&p.y)).map(|p| p.x).fold(f64::MIN, f64::max);
+        assert!(beside <= width - 3.0 + 0.11, "into the wall over the {width} mm ledge: x {beside}");
+    }
+    // A 40 mm floor that rises 0.05 mm, the tolerance: cut from end to end, and not into it.
+    let mut floor = box_mesh(Vec3::new(0.0, 0.0, -5.0), Vec3::new(40.0, 20.0, 1.0));
+    for p in floor.positions.iter_mut().filter(|p| p.z > 0.0) {
+        p.z += 0.05 * p.x / 40.0;
+    }
+    let (cuts, notice) = run(&floor, 1.05);
+    let (lo, hi) = cuts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.x), b.max(p.x)));
+    assert!(lo < 4.0 && hi > 36.0, "cut from x {lo} to {hi}: {:?}", notice.values);
+    for p in &cuts {
+        let under = 1.0 + 0.05 * (p.x + 3.0).clamp(0.0, 40.0) / 40.0;
+        assert!(p.z >= under - 0.002, "{:.3} mm into the floor at {p:?}", under - p.z);
+    }
+}
+
+#[test]
+fn a_morphed_spiral_over_many_small_areas_is_counted_area_by_area() {
+    // 36 pads, 20 x 20 mm and 40 mm apart. The estimate took the turns over all of them
+    // together (their common bounds) times the edge of all of them, and refused the job.
+    let pads: Vec<Mesh> = (0..36)
+        .map(|k| {
+            let (x, y) = ((k % 6) as f64 * 60.0, (k / 6) as f64 * 60.0);
+            box_mesh(Vec3::new(x, y, 0.0), Vec3::new(x + 20.0, y + 20.0, 5.0))
+        })
+        .collect();
+    let mesh = DropMesh::new(&merged(pads));
+    let tool = ball(6.0);
+    let mut ctx = ctx_3d(&tool, &mesh, heights(5.0, 0.0));
+    ctx.tolerance = 0.01;
+    ctx.boundary = crate::boundary::Plan::fixed(crate::boundary::Source::Part, crate::boundary::Containment::Center);
+    let (tp, notice) = generate(&op(OpKind::MorphedSpiral { stepover: 0.1 }), &ctx).unwrap();
+    assert_eq!(notice.values.get("areas"), Some(&serde_json::json!(36)));
+    assert!(tp.moves.len() > 5000, "{} moves", tp.moves.len());
+    // One area too fine is still refused before its rings are made.
+    let plate = DropMesh::new(&box_mesh(Vec3::ZERO, Vec3::new(1500.0, 1500.0, 5.0)));
+    let mut ctx = ctx_3d(&tool, &plate, heights(5.0, 0.0));
+    ctx.tolerance = 0.01;
+    let r = generate(&op(OpKind::MorphedSpiral { stepover: 0.05 }), &ctx);
+    assert!(matches!(r, Err(crate::CamError::TooLarge(_))), "{:?}", r.map(|(tp, _)| tp.moves.len()));
+}
+
+#[test]
+fn faces_that_touch_another_body_are_not_hidden_under_an_overhang() {
+    let hidden = |m: &Mesh| crate::simulate::hidden(&DropMesh::new(m), None, 0.2, 0.05).0;
+    let low = box_mesh(Vec3::ZERO, Vec3::new(30.0, 30.0, 10.0));
+    // Resting on it, let into it, and the same size as it (every wall flush).
+    for (name, upper) in [
+        ("resting", box_mesh(Vec3::new(5.0, 5.0, 10.0), Vec3::new(25.0, 25.0, 20.0))),
+        ("let in", box_mesh(Vec3::new(5.0, 5.0, 7.0), Vec3::new(25.0, 25.0, 20.0))),
+        ("flush", box_mesh(Vec3::new(0.0, 0.0, 10.0), Vec3::new(30.0, 30.0, 20.0))),
+    ] {
+        let area = hidden(&merged(vec![low.clone(), upper]));
+        assert!(area < 0.5, "{name}: {area} mm² hidden");
+    }
+    // A millimetre of air between them: the face is hidden.
+    let area = hidden(&merged(vec![low, box_mesh(Vec3::new(5.0, 5.0, 11.0), Vec3::new(25.0, 25.0, 20.0))]));
+    assert!((area - 400.0).abs() < 15.0, "{area} mm² hidden");
+}
+
+/// The 60 mm wedge of [`thin_tip`] as a grid of `cell` mm sees it: the steps along its edges.
+fn grid_wedge(cell: f64) -> Vec<Vec<Vec2>> {
+    let bounds = solidcraft_geom::Aabb2 { min: Vec2::new(-1.0, -3.0), max: Vec2::new(61.0, 3.0) };
+    let mut map = HeightMap::new(bounds, cell, 0.0).unwrap();
+    for j in 0..map.ny {
+        for i in 0..map.nx {
+            let p = map.point(i, j);
+            if p.x >= 0.0 && p.y.abs() <= 2.0 * (1.0 - p.x / 60.0) {
+                map.z[j * map.nx + i] = 1.0;
+            }
+        }
+    }
+    map.contours(0.5)
 }

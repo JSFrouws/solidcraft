@@ -156,7 +156,8 @@ the flutes counts only where the top of the flutes is clear of the part, or wher
 more than 0.5 mm in, so the flutes' own contact on a wall is not counted against it. The Z-map
 sees the part from above, so the setup's total also gives `hidden_area_mm2`: the part's surface
 facing the setup (up or sideways) with the part's own material straight over it, as under a
-tilted pillar. No tool along z reaches it. Over 4 mm², the notice warns with `undercut` and
+tilted pillar. No tool along z reaches it. A face another body stands on does not count: it is
+inside the part. Over 4 mm², the notice warns with `undercut` and
 says where. During
 `cam.generate` the same stock is carried from operation to operation, so an operation with
 `rest_machining: true` only cuts where material is left.

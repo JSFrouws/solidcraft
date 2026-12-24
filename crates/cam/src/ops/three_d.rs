@@ -358,10 +358,13 @@ impl Surface {
 
     /// Heights of flat areas: CL values shared by many cells.
     fn flat_levels(&self, tol: f64) -> Vec<f64> {
+        self.flat_runs(tol).into_iter().map(|(_, middle, _)| middle).collect()
+    }
+
+    /// The runs of CL values within `tol` of each other that many cells share, rising: the
+    /// lowest value, the middle one (half the cells are below it) and the highest.
+    fn flat_runs(&self, tol: f64) -> Vec<(f64, f64, f64)> {
         let mut vals: Vec<f64> = self.map.z.iter().copied().filter(|v| v.is_finite() && *v > self.floor + 1e-6).collect();
-        if vals.is_empty() {
-            return Vec::new();
-        }
         vals.sort_by(f64::total_cmp);
         let n = vals.len();
         let min_run = (n / 200).max(50);
@@ -373,7 +376,7 @@ impl Surface {
                 j += 1;
             }
             if j - i >= min_run {
-                out.push(vals[(i + j) / 2]);
+                out.push((vals[i], vals[(i + j) / 2], vals[j - 1]));
                 i = j;
             } else {
                 i += 1;
@@ -381,6 +384,41 @@ impl Surface {
         }
         out
     }
+
+    /// The cells the tool rests level on: the map runs on from them, along x and along y, to at
+    /// least one side at under half a degree. The cells along the foot of a wall or the edge of
+    /// a face are level to one side; on a slope neither side is.
+    fn level_cells(&self) -> Vec<bool> {
+        let m = &self.map;
+        let rise = m.cell * 0.5_f64.to_radians().tan();
+        (0..m.z.len())
+            .map(|k| {
+                let (i, j) = (k % m.nx.max(1), k / m.nx.max(1));
+                let Some(v) = m.get(i, j).filter(|v| v.is_finite()) else { return false };
+                let near = |a: usize, b: usize| m.get(a, b).is_some_and(|w| (w - v).abs() <= rise);
+                (near(i.wrapping_sub(1), j) || near(i + 1, j)) && (near(i, j.wrapping_sub(1)) || near(i, j + 1))
+            })
+            .collect()
+    }
+}
+
+/// The cells of `band` that lie in a part of it at least five cells wide: an opening of the
+/// mask by a disc two cells in radius.
+fn wide_cells(band: &[bool], nx: usize, ny: usize) -> Vec<bool> {
+    let disc: Vec<(i64, i64)> = (-2..=2).flat_map(|a: i64| (-2..=2).map(move |b: i64| (a, b))).filter(|(a, b)| a * a + b * b <= 4).collect();
+    let at = |mask: &[bool], i: i64, j: i64| {
+        i >= 0 && j >= 0 && i < nx as i64 && j < ny as i64 && mask.get(j as usize * nx + i as usize).copied().unwrap_or(false)
+    };
+    let pass = |mask: &[bool], all: bool| -> Vec<bool> {
+        (0..mask.len())
+            .map(|k| {
+                let (i, j) = ((k % nx.max(1)) as i64, (k / nx.max(1)) as i64);
+                let mut cells = disc.iter().map(|(a, b)| at(mask, i + a, j + b));
+                if all { cells.all(|c| c) } else { cells.any(|c| c) }
+            })
+            .collect()
+    };
+    pass(&pass(band, true), false)
 }
 
 /// Splits a polyline into pieces where `keep` holds and `margin` is not negative. Where only the
@@ -1322,9 +1360,14 @@ pub(crate) fn scallop_with(op: &Operation, ctx: &Context, stepover: f64, directi
     };
     let centres = if reach > 0.0 { offset::offset_set(&boundary, reach, ctx.tolerance.max(1e-3))? } else { boundary.clone() };
     let surface = |p: Vec2| ctx.model.and_then(|m| m.drop(&needle, &crate::frame::Frame::IDENTITY, p, floor)).map(|c| c.z);
-    if let Some(Standing { highest: h, at, over, unreached, unreached_at }) =
-        left_standing(&passes, &vtool, &area, &centres, (stepover * 0.5).max(0.1), limit, &eval, &surface)
-    {
+    let standing = left_standing(&passes, &vtool, &area, &centres, (stepover * 0.5).max(0.1), limit, &eval, &surface);
+    if standing.is_none() {
+        notice.issue(Issue::info(
+            "ridges_not_checked",
+            "what the passes leave standing was not checked (the tool is too small for so large an area), so there is no ridge_max; a smaller boundary is checked",
+        ));
+    }
+    if let Some(Standing { highest: h, at, over, unreached, unreached_at }) = standing {
         notice.value("ridge_max", r3(h));
         notice.value("ridge_area", r3(over));
         let warned = notice.issues.iter().any(|i| i.code == "scallop_uncut");
@@ -1722,15 +1765,20 @@ fn morphed_spiral(op: &Operation, ctx: &Context, stepover: f64) -> Result<(Toolp
     let vtool = ctx.virtual_tool();
     let stepover = super::not_finer_than_tolerance("stepover", if stepover > 0.0 { stepover } else { default_stepover(tool, true) }, ctx.tolerance)?;
     let surf = Surface::build(ctx, &vtool)?;
-    // The spiral has about (half the narrower side / stepover) turns of (perimeter / step)
-    // points each: refused before the rings are made when that is past the move limit.
+    // Each area's spiral has about (half its narrower side / stepover) turns of (its edge /
+    // step) points: refused before the rings are made when they add up past the move limit.
     let step = sample_step(ctx);
-    let b = polyline::bounds_of(&surf.boundary);
-    let turns = (b.size().x.min(b.size().y) * 0.5 / stepover).ceil();
-    let per_turn = (surf.boundary.iter().map(|l| polyline::perimeter(l)).sum::<f64>() / step).ceil().max(16.0);
-    if !(turns * per_turn <= crate::MAX_MOVES as f64) {
+    let (mut turns, mut points, mut spirals) = (0.0_f64, 0.0_f64, 0usize);
+    for area in surf.boundary.iter().filter(|l| polyline::is_ccw(l)) {
+        let size = polyline::bounds_of(std::slice::from_ref(area)).size();
+        let own = (size.x.min(size.y) * 0.5 / stepover).ceil();
+        turns = turns.max(own);
+        points += own * (polyline::perimeter(area) / step).ceil().max(16.0);
+        spirals += 1;
+    }
+    if !(points <= crate::MAX_MOVES as f64) {
         return Err(CamError::TooLarge(format!(
-            "a stepover of {stepover} mm makes about {turns:.0} turns of {per_turn:.0} points, past the {} move limit; use a larger stepover",
+            "a stepover of {stepover} mm makes about {points:.0} points (areas: {spirals}, up to {turns:.0} turns in one), past the {} move limit; use a larger stepover",
             crate::MAX_MOVES
         )));
     }
@@ -1848,7 +1896,19 @@ fn horizontal(op: &Operation, ctx: &Context, stepover: f64, direction: Direction
     let vtool = ctx.virtual_tool();
     let stepover = if stepover > 0.0 { stepover } else { default_stepover(tool, false) };
     let surf = Surface::build(ctx, &vtool)?;
-    let flats = surf.flat_levels(ctx.tolerance);
+    // A floor may rise a little within the tolerance: its level is the highest the tool rests
+    // level at in the run, so the whole floor is cut and the tool never goes into its high end.
+    let level_cells = surf.level_cells();
+    let mut rests: Vec<f64> = surf.map.z.iter().zip(&level_cells).filter(|(_, l)| **l).map(|(v, _)| *v).collect();
+    rests.sort_by(f64::total_cmp);
+    let flats: Vec<f64> = surf
+        .flat_runs(ctx.tolerance)
+        .into_iter()
+        .map(|(low, middle, high)| {
+            let below = rests.partition_point(|v| *v <= high);
+            below.checked_sub(1).and_then(|k| rests.get(k)).copied().filter(|v| *v >= low).unwrap_or(middle)
+        })
+        .collect();
     let lk = linker(op, ctx);
     let mut tp = Toolpath::new();
     let mut areas = 0usize;
@@ -1862,22 +1922,25 @@ fn horizontal(op: &Operation, ctx: &Context, stepover: f64, direction: Direction
         // block, 0.05 mm under its face, at a level of the band where the ball rolls over its edge).
         let m = &surf.map;
         let above = ctx.tolerance * 0.25;
+        // Where the level only crosses a slope, the cells within tol of it are a thin strip.
+        // Those are dropped; a strip as thin that is level (a narrow ledge) stays.
+        let band: Vec<bool> = m.z.iter().map(|v| v.is_finite() && *v <= z + above && *v > z - tol).collect();
+        let wide = wide_cells(&band, m.nx, m.ny);
         let flat = HeightMap {
             origin: m.origin,
             cell: m.cell,
             nx: m.nx,
             ny: m.ny,
-            z: m.z.iter().map(|v| if v.is_finite() && *v <= z + above { -(z - v).max(0.0) } else { f64::NEG_INFINITY }).collect(),
+            z: (0..m.z.len())
+                .map(|k| match m.z.get(k) {
+                    Some(v) if band[k] && (wide[k] || level_cells[k]) => -(z - v).max(0.0),
+                    // Below the band: the edge runs between the cells, where the map crosses it.
+                    Some(v) if v.is_finite() && *v <= z - tol => v - z,
+                    _ => f64::NEG_INFINITY,
+                })
+                .collect(),
         };
-        // Where the level only crosses a slope, the cells within tol of it are a thin strip:
-        // an opening (shrunk, then grown back, by two cells) keeps the flats and drops those.
-        let k = m.cell * 2.0;
-        let raw = flat.contours(-tol);
-        let region = match offset::offset_set(&raw, -k, ctx.tolerance.max(1e-3)) {
-            Ok(core) if core.is_empty() => Vec::new(),
-            Ok(core) => offset::offset_set(&core, k, ctx.tolerance.max(1e-3)).unwrap_or(raw),
-            Err(_) => raw,
-        };
+        let region = flat.contours(-tol);
         if region.is_empty() {
             continue;
         }

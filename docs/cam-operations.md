@@ -37,7 +37,7 @@ category's panel) and a `type` of `cam.operation.add`.
 | Steep and Shallow | Hybrid | `steep_shallow` | waterlines on steep areas, parallel on shallow; `steep_direction: both` for wall-by-wall waterlines |
 | Scallop | Constant stepover, Equidistant | `scallop` | rings grown inward from the boundary on the surface, an even ridge height apart (see below) |
 | Pencil | Corner cleanup, Rest finishing | `pencil` | passes where the tool touches two faces |
-| Horizontal | Flat, Flat areas | `horizontal` | finds flat areas and clears each at its level |
+| Horizontal | Flat, Flat areas | `horizontal` | finds flat areas, narrow ledges too, and clears each at its level; a floor that rises by less than the tolerance is cut whole, at its highest point |
 | Spiral | | `spiral` | outward spiral on the surface |
 | Radial | | `radial` | rays from a centre on the surface |
 | Morphed Spiral | | `morphed_spiral` | spiral morphed from the boundary |
@@ -102,6 +102,8 @@ It raises these issues:
 
 - `scallop_rule` (info): how many of the points stepped by distance.
 - `scallop_distance` (info): the whole operation stepped by distance.
+- `ridges_not_checked` (info): the tool is too small for so large an area (a 1 mm tool on about
+  500 × 500 mm), so what the passes leave was not measured and there is no `ridge_max`.
 - `scallop_uncut` (warning), with where:
   - a point inside the first ring lies more than a stepover and a half from every pass;
   - or more than a stepover squared of the part is out of every pass's reach.

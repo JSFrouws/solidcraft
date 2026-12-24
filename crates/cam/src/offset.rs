@@ -46,7 +46,7 @@ pub fn offset_set(set: &[Poly], d: f64, tol: f64) -> Result<Vec<Poly>> {
 }
 
 /// [`offset_set`] without the check that a shrink kept what it should.
-fn offset_unchecked(set: &[Poly], d: f64, tol: f64) -> Result<Vec<Poly>> {
+pub(crate) fn offset_unchecked(set: &[Poly], d: f64, tol: f64) -> Result<Vec<Poly>> {
     if !(d.is_finite() && tol.is_finite() && tol > 0.0) {
         return Err(CamError::Param("offset distance and tolerance must be finite, tolerance positive".into()));
     }
@@ -427,7 +427,7 @@ pub(crate) fn lost_more_than_offset_can(from: &[Poly], to: &[Poly], step: f64, t
 }
 
 /// The area half of [`lost_more_than_offset_can`], which is cheap.
-fn lost_more_area_than_offset_can(from: &[Poly], to: &[Poly], step: f64, tol: f64) -> bool {
+pub(crate) fn lost_more_area_than_offset_can(from: &[Poly], to: &[Poly], step: f64, tol: f64) -> bool {
     let mut bound = 0.0;
     for p in from {
         let n = p.len();
