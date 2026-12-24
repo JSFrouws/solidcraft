@@ -56,6 +56,7 @@ cam.operation.add   {setup, type: drill, tool: drill, cycle: peck, geometry: {so
 cam.generate        {setup}          → each operation's notice and stats
 cam.simulate        {setup}          → removed, rest, gouges, collisions
 cam.simulate.show   {setup, progress: 0.5}   → the stock and the tool in the viewport
+cam.verify          {}               → pass or fail: the finished part against the body
 cam.post            {setup, path: part.nc}   → G-code
 ```
 
@@ -175,6 +176,47 @@ computed again on the CPU: a cliff between neighbouring cells, and a contact exa
 of the tool, which f32 and the CPU may count differently. An operation or simulation that used
 it says so with the info issue `accelerated` and names the device in its `accelerator` value.
 Any GPU failure falls back to the CPU.
+
+## The finished part against the body
+
+`cam.verify` answers one question: is the part the toolpaths make, after the last setup, the body
+in the design? It takes the last setup and the setups its stock comes from, removes what every
+operation cuts from the first setup's stock (at any indexed angle), and looks at points spread
+over the whole surface of the body. The `result` is
+
+- `pass`: everything is within `tolerance` (0.1 mm), but for what is left on purpose;
+- `fail`: something is not;
+- `not_checked`: nothing wrong was found, but an operation that turns the tool or the part as it
+  cuts (5-axis, rotary, turning) or a laser could not be followed. This is not a pass;
+- `out_of_date`: a toolpath is missing or stale (`missing`, `stale`), as after a change to the design.
+
+`regions` lists each place that is off, with its size, position, faces, worst deviation (positive:
+material left; negative: cut away), the operation that cut there last, and a `finding`:
+
+| Finding | Meaning | Wrong |
+|---|---|---|
+| `untouched` | material left where no tool has been: a forgotten feature, or one made larger since | yes |
+| `cut_short` | material left where a cut stopped short | yes |
+| `corner` | a corner too tight for the smallest tool used | yes |
+| `overcut` | the body is cut into | yes |
+| `outside_stock` | the body reaches outside the stock | yes |
+| `tab`, `stock_to_leave`, `into_model` | tabs, stock to leave, threads, chamfers and engravings | no, on purpose |
+| `not_checked` | an operation that could not be followed may have cut it | not known |
+
+The part is coloured in the view: green where it is right, amber where material is left (stronger
+is more), red where it is cut into, blue for what is on purpose, grey for what was not checked.
+`show: false` leaves the view alone and `cam.simulate.hide` clears it; the colours also go as soon
+as the design or a toolpath changes.
+
+Its limits: cuts are held in columns `cell` wide (0.25 mm), so material thinner than that left on
+a vertical wall is not seen (`wall_resolution`), though a tool going into a wall is found exactly,
+move by move (`gouge_moves`). Tools with no `holder_diameter` get the warning
+`holder_not_checked`: nothing checks their holder for collisions. Setups with stock of their own
+are not taken for the same workpiece (`setups_left_out`).
+
+`cam.post` makes the same check, to 0.1 mm, before it writes anything. It refuses a part that
+fails or is out of date, saying why, unless it is given `allow_unverified: true` (in the app, the
+box **Post even if the check fails** in the Post form); the result is in its `verified`.
 
 ## The Manufacture workspace
 
@@ -401,6 +443,8 @@ lists them.
 grid, whose cells the message gives; see [cam-boundaries.md](cam-boundaries.md)),
 `no_toolpath`, `tool_too_large`, `tool_too_short`, `below_bottom`, `tilt_limit`,
 `shank_collision`, `holder_collision`, `fixture_collision`, `rapid_collision`, `gouge`, `gouge_move`,
+`untouched`, `cut_short`, `corner`, `overcut`, `outside_stock`, `not_followed`, `setups_left_out`,
+`holder_not_checked` (see `cam.verify` above), `unverified` (posted although the check did not pass),
 `unknown_parameter` (with the nearest valid name), `machine_axes` (the machine has fewer axes
 than the operation needs), `not_generated`, `sketch_not_level`, `face_not_level`,
 `hole_not_aligned`, `generation_failed`, `accelerated` (info: the GPU did part of the work),
@@ -414,6 +458,8 @@ area; see [cam-operations.md](cam-operations.md)).
   frame, linking, operations, kinematics, simulation, posts, the stored model.
 - `crates/engine/src/cmd/cam.rs`: the commands, geometry resolution from bodies, faces and
   sketches, the session's toolpath cache and simulation preview.
+- `crates/cam/src/verify.rs` and `crates/engine/src/cmd/cam_verify.rs`: the finished part against the
+  body (`cam.verify`), and the check before posting.
 - `crates/ui-egui/src/manufacture_workspace.rs`: the Manufacture workspace (ribbon tab, panel,
   button behaviour); `crates/ui-egui/src/cam_panel.rs` and the viewport: the simulation display
   and playback.

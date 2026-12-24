@@ -353,6 +353,8 @@ pub fn open_post(app: &mut SolveApp, setup: Option<u64>) {
         "program": program,
         "line_numbers": 0,
         "canned_cycles": true,
+        // Ticked to post a part that failed the check, or toolpaths that are out of date.
+        "allow_unverified": false,
     });
     app.cam_editor = Some(CamEditor::new(Target::Run("cam.post"), params));
 }
@@ -407,7 +409,13 @@ pub fn apply(app: &mut SolveApp, ed: &mut CamEditor) -> bool {
         m.remove("id");
     }
     // Post: the file comes next (the save window), and the post runs once it is chosen.
+    // It is tried first without a file: the finished part is checked against the body, and what
+    // stops it is shown here, beside the box that lets it through.
     if command == "cam.post" {
+        if let Err(e) = app.run(command, params.clone()) {
+            ed.message = Some((e, true));
+            return false;
+        }
         post_to_file(app, params);
         return true;
     }
@@ -611,7 +619,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 ui.label(RichText::new(why).color(t.error));
             }
             if let Some((m, error)) = &ed.message {
-                ui.label(RichText::new(m).color(if *error { t.error } else { t.warning }));
+                ui.add(egui::Label::new(RichText::new(m).color(if *error { t.error } else { t.warning })).wrap());
             }
         });
     match action {
@@ -1118,7 +1126,7 @@ fn run_form(
     let rest: Vec<String> = p.keys().filter(|k| k.as_str() != "setup" && !choices.iter().any(|c| c.0 == k.as_str())).cloned().collect();
     for key in rest {
         if let Some(v) = p.get_mut(&key) {
-            let label = label_of(&key, v);
+            let label = if key == "allow_unverified" { tr("manufacture.field.allow_unverified").to_string() } else { label_of(&key, v) };
             value(ui, inputs, &key, &label, v, None);
         }
     }
