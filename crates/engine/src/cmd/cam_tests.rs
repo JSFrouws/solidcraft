@@ -177,12 +177,14 @@ fn block_is_faced_roughed_profiled_and_drilled() {
     assert!(sim["total"]["removed_volume_mm3"].as_f64().unwrap() > 1500.0, "{}", sim["notice"]);
     assert_eq!(sim["notice"]["status"], "ok", "{}", sim["notice"]);
     // Post: one program, two tools, canned peck cycle, ends with M30.
-    let post = run(&mut s, "cam.post", json!({"setup": setup, "allow_unknown_machine": true}));
+    let post = run(&mut s, "cam.post", json!({"setup": setup, "allow_unknown_machine": true, "allow_unverified": true}));
     let g = post["gcode"].as_str().unwrap();
     assert!(g.contains("T1 M6") && g.contains("T2 M6"), "{}", &g[..600]);
     assert!(g.contains("G83"), "{}", &g[g.len() - 800..]);
     assert!(g.trim_end().ends_with("M30\n%"), "{}", &g[g.len() - 100..]);
-    assert_eq!(post["notice"]["status"], "ok", "{}", post["notice"]);
+    // The pocket's sharp corners keep the end mill's radius: said, and nothing else is.
+    let codes: Vec<&Value> = post["notice"]["issues"].as_array().unwrap().iter().map(|i| &i["code"]).collect();
+    assert_eq!((codes, &post["verified"]), (vec![&json!("unverified")], &json!("fail")), "{}", post["notice"]);
     // Changing the design marks the toolpaths stale.
     run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 0, 10], "operation": "join", "targets": ["Block"]}));
     let n = run(&mut s, "cam.notices", json!({}));
@@ -224,7 +226,7 @@ fn rotary_part_posts_with_a_words() {
         assert!(m.get(5).is_some(), "tilted move without axis: {m}");
     }
     assert!(tp["stats"]["max_tilt_deg"].as_f64().unwrap() > 90.0);
-    let post = run(&mut s, "cam.post", json!({"setup": setup, "allow_unknown_machine": true}));
+    let post = run(&mut s, "cam.post", json!({"setup": setup, "allow_unknown_machine": true, "allow_unverified": true}));
     assert_eq!(post["post"], "fiveaxis");
     let g = post["gcode"].as_str().unwrap();
     assert!(g.lines().any(|l| l.contains(" A") || l.starts_with('A')), "{}", &g[..800]);
@@ -275,7 +277,7 @@ fn a_rotary_along_y_takes_its_axis_from_the_machine_through_the_setup_origin() {
         assert!((6.9..=10.2).contains(&r), "{m}");
         assert!(m[2].as_f64().unwrap().abs() <= 30.0 + 1e-6, "{m}");
     }
-    let post = run(&mut s, "cam.post", json!({"setup": setup}));
+    let post = run(&mut s, "cam.post", json!({"setup": setup, "allow_unverified": true}));
     let code = post["gcode"].as_str().unwrap();
     assert!(code.lines().any(|l| l.split_whitespace().any(|w| w.starts_with('A'))), "{}", &code[..code.len().min(800)]);
     // After the table turns, every posted point lies on the machine's YZ plane.
@@ -316,7 +318,7 @@ fn the_starmacnc_6060_rotary_turns_a_shaft_along_y() {
     assert_eq!(g["setups"][0]["operations"][0]["status"], "ok", "{g} {op}");
     // The machine names the mach3 post, which comes in its own pull request; the 4-axis
     // generic post checks the motion here.
-    let post = run(&mut s, "cam.post", json!({"setup": setup, "post": "fiveaxis"}));
+    let post = run(&mut s, "cam.post", json!({"setup": setup, "post": "fiveaxis", "allow_unverified": true}));
     let code = post["gcode"].as_str().unwrap();
     assert!(code.lines().any(|l| l.split_whitespace().any(|w| w.starts_with('A'))), "{}", &code[..code.len().min(800)]);
     // X stays at 0 on every cut: the part turns under the tool instead.
@@ -368,8 +370,9 @@ fn swarf_and_indexed_orientation() {
         let a = &m[5];
         assert!((a[1].as_f64().unwrap() + 1.0).abs() < 1e-9, "{m}");
     }
-    let post = run(&mut s, "cam.post", json!({"setup": setup, "allow_unknown_machine": true}));
-    assert_eq!(post["notice"]["status"], "ok", "{}", post["notice"]);
+    let post = run(&mut s, "cam.post", json!({"setup": setup, "allow_unknown_machine": true, "allow_unverified": true}));
+    // The part is unfinished; nothing else is wrong.
+    assert!(post["notice"]["issues"].as_array().unwrap().iter().all(|i| i["code"] == "unverified"), "{}", post["notice"]);
     assert!(post["gcode"].as_str().unwrap().contains("A"));
 }
 
@@ -516,7 +519,7 @@ fn carvera_program_uses_the_kit_the_checks_and_the_makera_post() {
             assert!(i["code"] == "tool_diameter_mismatch" || i["code"] == "material_unknown", "{o}");
         }
     }
-    let post = run(&mut s, "cam.post", json!({"allow_unknown_machine": true}));
+    let post = run(&mut s, "cam.post", json!({"allow_unknown_machine": true, "allow_unverified": true}));
     assert_eq!(post["post"], "makera", "{post}");
     let code = post["gcode"].as_str().unwrap();
     assert!(code.contains("M6 T1") && code.contains("M6 T9") && !code.contains("G43") && !code.contains("G83"), "{}", &code[..400]);
@@ -625,7 +628,7 @@ fn every_operation_kind_has_a_command_and_the_new_kinds_cut() {
     assert!(zs.iter().all(|z| *z >= -1e-6 && *z <= 10.0 + 1e-6), "{zs:?}");
     assert!(zs.iter().filter(|z| (**z - 10.0).abs() < 1e-6).count() > zs.len() / 2, "mostly on the top face");
     // The makera post writes G84 as an expanded cycle and the generic one as a canned cycle.
-    let p = run(&mut s, "cam.post", json!({"post": "generic", "allow_unknown_machine": true}));
+    let p = run(&mut s, "cam.post", json!({"post": "generic", "allow_unknown_machine": true, "allow_unverified": true}));
     assert!(p["gcode"].as_str().unwrap().contains("G84"), "{}", &p["gcode"].as_str().unwrap()[..300]);
 }
 
@@ -669,7 +672,7 @@ fn laser_programs_post_in_makera_laser_mode() {
     // The stock simulation leaves laser work alone.
     let sim = run(&mut s, "cam.simulate", json!({}));
     assert_eq!(sim["notice"]["values"]["gouge_cells"], 0, "{}", sim["notice"]);
-    let post = run(&mut s, "cam.post", json!({"allow_unknown_machine": true}));
+    let post = run(&mut s, "cam.post", json!({"allow_unknown_machine": true, "allow_unverified": true}));
     let code = post["gcode"].as_str().unwrap();
     let on = code.find("\nM321\n").unwrap_or_else(|| panic!("{code}"));
     let off = code.find("\nM322\n").unwrap_or_else(|| panic!("{code}"));
@@ -735,7 +738,7 @@ fn turning_on_the_rotary_axis_faces_grooves_and_threads() {
     assert!(xs.iter().all(|x| *x >= -25.0 - 1e-6 && *x <= -10.0 + 1e-6));
     assert_ne!(by(&profile["id"])["status"], "error");
     // The makera post writes the turns as A words with the tool vertical.
-    let post = run(&mut s, "cam.post", json!({"setup": setup, "allow_unknown_machine": true}));
+    let post = run(&mut s, "cam.post", json!({"setup": setup, "allow_unknown_machine": true, "allow_unverified": true}));
     assert_eq!(post["post"], "makera");
     let code = post["gcode"].as_str().unwrap();
     assert!(code.lines().filter(|l| l.contains(" A")).count() > 300, "{}", &code[..600]);
@@ -1010,7 +1013,7 @@ fn operations_are_parametric_steps_each_depending_on_the_ones_before() {
     let list = run(&mut s, "cam.operation.list", json!({}));
     assert_eq!(list["operations"][1]["generated"], false, "{list}");
     assert!(!super::cam::shown_toolpaths(&s).iter().any(|x| x.0 == rough), "its toolpath is no longer drawn");
-    let post = run(&mut s, "cam.post", json!({"allow_unknown_machine": true}));
+    let post = run(&mut s, "cam.post", json!({"allow_unknown_machine": true, "allow_unverified": true}));
     assert!(post["notice"]["issues"].as_array().unwrap().iter().any(|i| i["code"] == "stale"), "{}", post["notice"]);
     let g = run(&mut s, "cam.generate", json!({}));
     assert_eq!((g["regenerated"].as_u64(), g["reused"].as_u64()), (Some(2), Some(1)), "{g}");
@@ -1493,7 +1496,7 @@ fn a_machine_nobody_named_is_reported_and_its_program_refused() {
     let id = st["id"].as_u64().unwrap();
     run(&mut s, "cam.machine.set", json!({"setup": id, "machine": "carvera"}));
     run(&mut s, "cam.generate", json!({}));
-    let p = run(&mut s, "cam.post", json!({}));
+    let p = run(&mut s, "cam.post", json!({"allow_unverified": true}));
     assert!(!p["notice"].to_string().contains("machine_unknown"), "{}", p["notice"]);
 }
 
@@ -1632,7 +1635,7 @@ fn mach3_post_stops_the_spindle_before_each_manual_tool_change() {
         json!({"setup": setup, "type": "drill", "tool": drill, "name": "Drill", "cycle": "peck", "peck": 2, "break_through": 1, "geometry": {"source": "holes", "points": [[13, 10, 5]]}}),
     );
     run(&mut s, "cam.generate", json!({"setup": setup}));
-    let post = run(&mut s, "cam.post", json!({"setup": setup, "post": "mach3"}));
+    let post = run(&mut s, "cam.post", json!({"setup": setup, "post": "mach3", "allow_unverified": true}));
     assert_eq!(post["post"], "mach3");
     let g = post["gcode"].as_str().unwrap();
     let lines: Vec<&str> = g.lines().map(str::trim).collect();
@@ -1742,4 +1745,124 @@ fn a_bore_of_holes_of_different_sizes_bores_each_to_its_own_size() {
     run(&mut s, "cam.generate", json!({"setup": setup}));
     let sim = run(&mut s, "cam.simulate", json!({"setup": setup}));
     assert!(!sim.to_string().contains("below the model"), "holes picked one by one keep their own sizes: {sim}");
+}
+
+/// A 96 x 64 x 12 plate with a round pocket `pocket` across, 4 deep, in the middle and four
+/// 6.8 mm holes, in stock of its own size: a 4 mm end mill for the pocket, a drill for the holes.
+fn plate() -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "pocket", "expression": "32 mm"}));
+    run(&mut s, "solid.box", json!({"length": 96, "width": 64, "height": 12, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": "pocket", "height": 4, "base": [48, 32, 8], "operation": "cut", "targets": ["Plate"]}));
+    for (x, y) in [(12, 12), (84, 12), (12, 52), (84, 52)] {
+        run(&mut s, "solid.cylinder", json!({"diameter": 6.8, "height": 14, "base": [x, y, -1], "operation": "cut", "targets": ["Plate"]}));
+    }
+    let mill = add_flat(&mut s, 4.0);
+    let drill = run(&mut s, "cam.tool.add", json!({"name": "6.8 drill", "kind": "drill", "diameter": 6.8, "flute_length": 40, "overall_length": 70}))
+        ["id"]
+        .as_u64()
+        .unwrap();
+    let setup =
+        run(&mut s, "cam.setup.create", json!({"machine": TEST_MILL.clone(), "stock": {"mode": "fixed_box", "min": [0, 0, 0], "max": [96, 64, 12]}}))
+            ["id"]
+            .as_u64()
+            .unwrap();
+    run(
+        &mut s,
+        "cam.operation.pocket2d",
+        json!({"setup": setup, "tool": mill, "stepover": 1.5, "stepdown": 2, "geometry": {"source": "faces", "points": [[48, 32, 8]]}}),
+    );
+    run(
+        &mut s,
+        "cam.operation.drill",
+        json!({"setup": setup, "tool": drill, "break_through": 0.5, "geometry": {"source": "holes", "points": [[15.4, 12, 6], [87.4, 12, 6], [15.4, 52, 6], [87.4, 52, 6]]}}),
+    );
+    (s, setup)
+}
+
+#[test]
+fn a_pocket_made_larger_after_its_toolpath_is_caught_before_posting() {
+    let (mut s, setup) = plate();
+    // Nothing generated yet: not a pass, and nothing to post.
+    assert_eq!(run(&mut s, "cam.verify", json!({}))["result"], "out_of_date");
+    run(&mut s, "cam.generate", json!({}));
+    let v = run(&mut s, "cam.verify", json!({}));
+    assert_eq!((&v["result"], &v["region_count"]), (&json!("pass"), &json!(0)), "{v}");
+    assert!(super::cam_verify::shown(&s).is_some_and(|c| c.patches.is_empty()), "the part is coloured, nothing on it off");
+    // A drill that stops with its tip at the bottom leaves its cone in the hole.
+    let holes = s.doc.manufacture.setup(setup).unwrap().operations[1].id;
+    run(&mut s, "cam.operation.set", json!({"operation": holes, "break_through": 0}));
+    run(&mut s, "cam.generate", json!({}));
+    let v = run(&mut s, "cam.verify", json!({}));
+    assert_eq!(
+        (&v["result"], &v["regions"][0]["finding"], &v["regions"][0]["operation"]),
+        (&json!("fail"), &json!("cut_short"), &json!(holes)),
+        "{v}"
+    );
+    run(&mut s, "cam.operation.set", json!({"operation": holes, "break_through": 0.5}));
+    run(&mut s, "cam.generate", json!({}));
+    let post = run(&mut s, "cam.post", json!({"setup": setup}));
+    assert_eq!(post["verified"], "pass", "{}", post["notice"]);
+    // 32 to 44 mm: the toolpath still cuts the old pocket, 6 mm short all round.
+    run(&mut s, "parameters.change", json!({"name": "pocket", "expression": "44 mm"}));
+    assert!(super::cam_verify::shown(&s).is_none(), "the old colours went with the old part");
+    let v = run(&mut s, "cam.verify", json!({}));
+    assert_eq!((&v["result"], v["stale"].as_array().map(Vec::len)), (&json!("out_of_date"), Some(2)), "{v}");
+    let ring = &v["regions"][0];
+    assert_eq!((&ring["finding"], &ring["wrong"]), (&json!("untouched"), &json!(true)), "{v}");
+    // The ring's floor, pi (22^2 - 16^2), and the wall the tool never reached, pi 44 x 4.
+    let area = ring["area_mm2"].as_f64().unwrap();
+    assert!((area - (716.3 + 552.9)).abs() < 40.0, "{ring}");
+    assert!((ring["deviation_mm"].as_f64().unwrap() - 4.0).abs() < 0.1, "4 mm down to it, less than the 6 across: {ring}");
+    // Refused, with nothing written, until it is said to be all right.
+    let file = std::env::temp_dir().join(format!("solidcraft_cam_verify_{}.nc", std::process::id()));
+    let path = file.to_string_lossy().to_string();
+    let e = fails(&mut s, "cam.post", json!({"setup": setup, "path": path}));
+    assert!(e.contains("unverified") && e.contains("allow_unverified") && e.contains("changed since"), "{e}");
+    assert!(!file.exists());
+    let post = run(&mut s, "cam.post", json!({"setup": setup, "allow_unverified": true}));
+    assert!(post["notice"]["issues"].as_array().unwrap().iter().any(|i| i["code"] == "unverified"), "{}", post["notice"]);
+    // Generated again, it is right again.
+    run(&mut s, "cam.generate", json!({}));
+    assert_eq!(run(&mut s, "cam.verify", json!({}))["result"], "pass");
+    assert_eq!(run(&mut s, "cam.post", json!({"setup": setup}))["verified"], "pass");
+    // Hiding the simulation clears the colours.
+    run(&mut s, "cam.simulate.hide", json!({}));
+    assert!(super::cam_verify::shown(&s).is_none());
+}
+
+#[test]
+fn a_verified_part_says_what_was_left_on_purpose_and_what_was_not_checked() {
+    let (mut s, setup) = plate();
+    let pocket = s.doc.manufacture.setup(setup).unwrap().operations[0].id;
+    // Stock left on purpose is no failure. The tools have no holder: said, not passed over.
+    run(&mut s, "cam.operation.set", json!({"operation": pocket, "stock_to_leave_axial": 0.3}));
+    run(&mut s, "cam.generate", json!({}));
+    let v = run(&mut s, "cam.verify", json!({}));
+    assert_eq!(v["result"], "pass", "{v}");
+    assert!(v["regions"].as_array().unwrap().iter().any(|r| r["finding"] == "stock_to_leave" && r["wrong"] == false), "{v}");
+    let codes =
+        |v: &Value| -> Vec<String> { v["notice"]["issues"].as_array().unwrap().iter().map(|i| i["code"].as_str().unwrap().to_string()).collect() };
+    assert!(codes(&v).contains(&"holder_not_checked".to_string()), "{v}");
+    // A toolpath for the wrong pocket, up to date but wrong: a circle of 32 in a pocket of 44.
+    run(&mut s, "parameters.change", json!({"name": "pocket", "expression": "44 mm"}));
+    let circle: Vec<[f64; 2]> =
+        (0..128).map(|k| f64::from(k) * std::f64::consts::TAU / 128.0).map(|a| [48.0 + 16.0 * a.cos(), 32.0 + 16.0 * a.sin()]).collect();
+    run(
+        &mut s,
+        "cam.operation.set",
+        json!({"operation": pocket, "stock_to_leave_axial": 0, "geometry": {"source": "loops", "loops": [circle]}, "heights": {"bottom": {"from": "model_top", "offset": -4}}}),
+    );
+    run(&mut s, "cam.generate", json!({}));
+    let v = run(&mut s, "cam.verify", json!({}));
+    assert_eq!((&v["result"], &v["regions"][0]["finding"]), (&json!("fail"), &json!("untouched")), "{v}");
+    let e = fails(&mut s, "cam.post", json!({"setup": setup}));
+    assert!(e.contains("fail") && e.contains("no tool has been"), "{e}");
+    // A second setup of its own stock is not taken for the same workpiece.
+    run(&mut s, "cam.setup.create", json!({"name": "Other", "stock": {"mode": "relative_box"}}));
+    let v = run(&mut s, "cam.verify", json!({"setup": setup, "show": false}));
+    assert!(codes(&v).contains(&"setups_left_out".to_string()), "{v}");
+    for bad in [json!({"tolerance": 0}), json!({"cell": 99}), json!({"min_area": "x"}), json!({"setup": 999})] {
+        fails(&mut s, "cam.verify", bad);
+    }
 }

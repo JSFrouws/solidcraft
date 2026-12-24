@@ -1034,7 +1034,7 @@ fn build_scene(
         })
         .flatten()
         .collect();
-    let sim_hidden: Vec<String> = s.cam.preview.as_ref().filter(|pv| pv.hide_model).map(|pv| pv.bodies.clone()).unwrap_or_default();
+    let sim_hidden = crate::cmd::cam_verify::stood_in_for(s);
     let mut thread_budget = crate::cosmetic_threads::Budget::default();
     // Where the section cuts each closed solid body, by its mesh in `sc.meshes`: their hatches.
     let mut cuts: Vec<(usize, u64, Vec<(Vec3, Vec3)>)> = Vec::new();
@@ -1108,6 +1108,26 @@ fn build_scene(
     // Isocurve Analysis: the isoparametric curves of each face it shows, on the faces.
     for line in s.isocurve_lines().iter().flat_map(|lines| lines.iter()) {
         sc.lines.push(SceneLine { points: line.points.clone(), color: p.isocurve, alpha: 1.0, width: 1.4, on_top: false });
+    }
+    // The checked part (`cam.verify`): green where it is right, amber where material is left,
+    // red where the body is cut into, blue what is left on purpose, grey what was not checked.
+    if let Some(c) = crate::cmd::cam_verify::shown(s) {
+        use crate::cmd::cam_verify::Shade;
+        for (_, m) in &c.bodies {
+            sc.meshes.push(SceneMesh::solid(Arc::clone(m), Rgb(128, 176, 138)));
+        }
+        for (shade, m) in &c.patches {
+            let col = match shade {
+                Shade::LeftLittle => Rgb(240, 214, 120),
+                Shade::Left => Rgb(236, 170, 50),
+                Shade::LeftMuch => Rgb(206, 112, 20),
+                Shade::OverLittle => Rgb(232, 120, 120),
+                Shade::Over => Rgb(222, 52, 52),
+                Shade::OnPurpose => Rgb(90, 140, 210),
+                Shade::NotChecked => Rgb(140, 140, 148),
+            };
+            sc.meshes.push(SceneMesh::solid(Arc::new(m.clone()), col));
+        }
     }
     // Machining simulation (`cam.simulate.show`): the stock as cut so far, the tool where it
     // stands, the path made and the path to come.

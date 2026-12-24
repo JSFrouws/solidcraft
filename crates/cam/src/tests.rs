@@ -16,7 +16,8 @@ use crate::post::{Post, PostOperation, post_program};
 use crate::setup::{Geometry, Operation, StockShape};
 use crate::simulate::{SimOperation, Simulator, StockMap, model_map, simulate};
 use crate::tool::{Tool, ToolKind};
-use crate::toolpath::{MoveKind, Toolpath};
+use crate::toolpath::{Move, MoveKind, Toolpath};
+use crate::verify::{Finding, VerifyOp, VerifyReport, verify};
 
 fn close(a: f64, b: f64, tol: f64) -> bool {
     (a - b).abs() <= tol
@@ -3992,4 +3993,112 @@ fn scallop_with_a_ball_leaves_only_the_ridge_its_stepover_promises_on_smooth_par
             }
         }
     });
+}
+
+/// A 10 mm flat end mill over the whole top of a 40 x 30 block, its tip at `z`.
+fn face_at(z: f64) -> Toolpath {
+    let mut tp = Toolpath::new();
+    tp.rapid(Vec3::new(-10.0, 0.0, 20.0)).unwrap();
+    for k in 0..=6 {
+        let y = k as f64 * 5.0;
+        let (a, b) = if k % 2 == 0 { (-10.0, 50.0) } else { (50.0, -10.0) };
+        tp.cut(Vec3::new(a, y, z), 500.0).unwrap();
+        tp.cut(Vec3::new(b, y, z), 500.0).unwrap();
+    }
+    tp
+}
+
+fn verify_op<'a>(tool: &'a Tool, toolpath: &'a Toolpath) -> VerifyOp<'a> {
+    VerifyOp { id: 7, name: "Face", tool, toolpath, wcs: Frame::IDENTITY, leave: 0.0, tab_height: None, into_model: false, turns: false }
+}
+
+/// Stock 40 x 30 x 10, the body 8 high in it.
+fn verify_block(ops: &[VerifyOp], body: Vec3) -> VerifyReport {
+    let stock = StockShape::Box { min: Vec3::ZERO, max: Vec3::new(40.0, 30.0, 10.0) };
+    let mesh = std::sync::Arc::new(box_mesh(Vec3::ZERO, body));
+    verify(ops, &stock, &Frame::IDENTITY, &[("Block".to_string(), mesh)], 0.1, None, 1.0).unwrap()
+}
+
+#[test]
+fn the_finished_part_is_checked_against_the_body() {
+    let tool = flat(10.0);
+    let body = Vec3::new(40.0, 30.0, 8.0);
+    // Faced to the body's height: right all over (the surface is 2 (40·30 + 40·8 + 30·8)).
+    let right = face_at(8.0);
+    let r = verify_block(&[verify_op(&tool, &right)], body);
+    assert!(!r.is_wrong() && r.regions.is_empty(), "{:?}", r.regions);
+    assert!(close(r.area_mm2, 3520.0, 1e-6) && close(r.good_area_mm2, 3520.0, 1e-6), "{r:?}");
+    // 0.3 mm high: material left over the whole top, where a tool has been.
+    let high = face_at(8.3);
+    let r = verify_block(&[verify_op(&tool, &high)], body);
+    assert!(r.is_wrong() && r.regions.len() == 1, "{:?}", r.regions);
+    let g = &r.regions[0];
+    assert_eq!((g.finding, g.operation), (Finding::CutShort, Some(7)));
+    assert!(close(g.deviation_mm, 0.3, 1e-9) && close(g.area_mm2, 1200.0, 1.0), "{g:?}");
+    // The same on purpose.
+    let r = verify_block(&[VerifyOp { leave: 0.3, ..verify_op(&tool, &high) }], body);
+    assert!(!r.is_wrong() && r.regions[0].finding == Finding::StockToLeave, "{:?}", r.regions);
+    // 0.3 mm low: cut into the body, by the surface and by the moves.
+    let low = face_at(7.7);
+    let r = verify_block(&[verify_op(&tool, &low)], body);
+    assert!(r.regions.iter().any(|g| g.finding == Finding::Overcut && close(g.deviation_mm, -0.3, 1e-9)), "{:?}", r.regions);
+    assert!(r.gouge_moves > 0 && r.is_wrong());
+    // Never machined at all: 2 mm left on the whole top.
+    let r = verify_block(&[], body);
+    assert_eq!((r.regions.len(), r.regions[0].finding), (1, Finding::Untouched), "{:?}", r.regions);
+    assert!(close(r.regions[0].deviation_mm, 2.0, 1e-9), "{:?}", r.regions);
+    // The body stands 1 mm out of the stock.
+    let r = verify_block(&[], Vec3::new(40.0, 30.0, 11.0));
+    assert!(r.is_wrong() && r.regions.iter().any(|g| g.finding == Finding::OutsideStock && close(g.deviation_mm, -1.0, 1e-9)), "{:?}", r.regions);
+}
+
+#[test]
+fn a_check_sees_a_side_left_standing_and_does_not_pass_what_it_cannot_follow() {
+    let tool = flat(10.0);
+    // The body stops 3 mm short of the stock's side at x 40; its other faces are the stock's.
+    let body = Vec3::new(37.0, 30.0, 8.0);
+    let top = face_at(8.0);
+    let r = verify_block(&[verify_op(&tool, &top)], body);
+    let g = r.regions.iter().find(|g| g.finding.is_wrong()).unwrap();
+    assert!(close(g.deviation_mm, 3.0, 0.05) && close(g.area_mm2, 240.0, 8.0), "{g:?}");
+    // Cut along the side: a cutter's radius out from it, right; 0.6 mm further out, material left.
+    let side = |x: f64| {
+        let mut tp = Toolpath::new();
+        tp.rapid(Vec3::new(x, -10.0, 20.0)).unwrap();
+        tp.cut(Vec3::new(x, -10.0, 0.0), 300.0).unwrap();
+        tp.cut(Vec3::new(x, 40.0, 0.0), 500.0).unwrap();
+        tp
+    };
+    let (good, far) = (side(42.0), side(42.6));
+    let r = verify_block(&[verify_op(&tool, &top), verify_op(&tool, &good)], body);
+    assert!(!r.is_wrong(), "{:?}", r.regions);
+    let r = verify_block(&[verify_op(&tool, &top), verify_op(&tool, &far)], body);
+    let g = r.regions.iter().find(|g| g.finding.is_wrong()).unwrap();
+    assert!(close(g.deviation_mm, 0.6, 0.26), "to within a column: {g:?}");
+    // The same finish by a tool that turns as it cuts: not followed, so never right and never
+    // wrong either.
+    let mut turning = good.clone();
+    let tilt = Vec3::new(0.1, 0.0, 1.0).normalized().unwrap();
+    turning.push(Move::new(MoveKind::Cut, Vec3::new(42.0, 41.0, 0.0), 500.0).with_axis(tilt)).unwrap();
+    let r = verify_block(&[verify_op(&tool, &top), verify_op(&tool, &turning)], body);
+    assert_eq!(r.not_followed, vec![7]);
+    assert!(!r.is_wrong() && r.regions.iter().any(|g| g.finding == Finding::NotChecked), "{:?}", r.regions);
+}
+
+#[test]
+fn a_part_turned_over_is_checked_from_both_sides() {
+    // A 6 high body in the middle of the 10 high stock: 2 mm off each side.
+    let tool = flat(10.0);
+    let stock = StockShape::Box { min: Vec3::ZERO, max: Vec3::new(40.0, 30.0, 10.0) };
+    let mesh = std::sync::Arc::new(box_mesh(Vec3::new(0.0, 0.0, 2.0), Vec3::new(40.0, 30.0, 8.0)));
+    let bodies = [("Block".to_string(), mesh)];
+    let tp = face_at(8.0);
+    // Turned over about x: the setup's origin at the stock's far bottom corner.
+    let over = Frame::new(Vec3::new(0.0, 30.0, 10.0), Vec3::new(0.0, 0.0, -1.0), Vec3::new(1.0, 0.0, 0.0)).unwrap();
+    let ops = [verify_op(&tool, &tp), VerifyOp { id: 8, wcs: over, ..verify_op(&tool, &tp) }];
+    let r = verify(&ops, &stock, &Frame::IDENTITY, &bodies, 0.1, None, 1.0).unwrap();
+    assert!(!r.is_wrong() && r.directions == 2, "{:?}", r.regions);
+    let r = verify(&ops[..1], &stock, &Frame::IDENTITY, &bodies, 0.1, None, 1.0).unwrap();
+    assert_eq!((r.regions.len(), r.regions[0].finding), (1, Finding::Untouched), "{:?}", r.regions);
+    assert!(close(r.regions[0].max.z, 2.0, 1e-9) && close(r.regions[0].area_mm2, 1200.0, 1.0), "the underside: {:?}", r.regions);
 }
