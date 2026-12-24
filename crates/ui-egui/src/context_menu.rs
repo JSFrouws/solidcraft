@@ -3763,7 +3763,9 @@ mod manufacture_tests {
             assert!(matches!(panel, "2D MILLING" | "3D MILLING" | "DRILLING" | "MULTI-AXIS" | "TURNING" | "LASER"), "{id} on {panel}");
         }
         // The CAM commands sit on that tab and nowhere in the design tabs.
-        for id in ["cam.tool.add", "cam.setup.create", "cam.operation.face", "cam.generate", "cam.simulate.show", "cam.post", "cam.inspect"] {
+        for id in
+            ["cam.tool.add", "cam.setup.create", "cam.operation.face", "cam.generate", "cam.simulate.show", "cam.verify", "cam.post", "cam.inspect"]
+        {
             let spec = solidcraft_engine::find_command(id).unwrap();
             assert_eq!(crate::workspace::destination(spec).map(|(t, _)| t), Some("MANUFACTURE"), "{id}");
         }

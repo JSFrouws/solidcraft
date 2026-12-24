@@ -58,6 +58,7 @@ pub mod align;
 pub mod appearance;
 pub mod bom;
 pub mod browser;
+pub mod cam_verify;
 pub mod canvas;
 pub mod cell_grid;
 pub mod clearance;

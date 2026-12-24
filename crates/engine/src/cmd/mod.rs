@@ -25,6 +25,7 @@ pub(crate) mod browser;
 pub mod cam;
 #[cfg(test)]
 mod cam_tests;
+pub mod cam_verify;
 mod cell_grid;
 pub(crate) mod clearance;
 mod clipboard;
@@ -374,6 +375,7 @@ pub fn command_specs() -> Vec<&'static CommandSpec> {
     v.extend(cell_grid::COMMANDS.iter());
     v.extend(mesh::COMMANDS.iter());
     v.extend(cam::COMMANDS.iter());
+    v.extend(cam_verify::COMMANDS.iter());
     v.extend(construct_auto::COMMANDS.iter());
     v.extend(plugin::COMMANDS.iter());
     v.extend(construct::COMMANDS.iter());

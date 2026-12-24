@@ -26,7 +26,7 @@ pub fn enter(app: &mut SolveApp, on: bool) -> Result<(), String> {
         }
         app.ui.tab = TAB.into();
     } else if active(app) {
-        if app.session.cam.preview.is_some() {
+        if app.session.cam.preview.is_some() || app.session.cam.check.is_some() {
             let _ = app.run("cam.simulate.hide", json!({}));
         }
         app.ui.tab = "MODEL".into();
@@ -39,7 +39,7 @@ pub fn enter(app: &mut SolveApp, on: bool) -> Result<(), String> {
 /// brings the workspace with it, so the simulation never plays over the design tabs.
 pub fn sync(app: &mut SolveApp) {
     if !active(app)
-        && app.session.cam.preview.is_some()
+        && (app.session.cam.preview.is_some() || solidcraft_engine::cmd::cam_verify::shown(&app.session).is_some())
         && !crate::render_workspace::active(app)
         && app.session.active_sketch.is_none()
         && app.dialog.is_none()
@@ -232,7 +232,7 @@ fn kind_template(kind: &str, setup: Option<u64>, tool: Option<u64>, tools: &[(u6
     call
 }
 
-fn status_color(t: &Tokens, status: &str) -> Color32 {
+pub(crate) fn status_color(t: &Tokens, status: &str) -> Color32 {
     match status {
         "ok" => t.agent_ok,
         "warning" => t.warning,
@@ -435,7 +435,7 @@ pub fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                     ui.add_space(t.space_12);
                     ui.horizontal_wrapped(|ui| {
-                        for (label, id) in [("Generate", "cam.generate"), ("Simulate", "cam.simulate.show"), ("Post", "cam.post")] {
+                        for (label, id) in [("Generate", "cam.generate"), ("Simulate", "cam.simulate.show"), ("Verify Part", "cam.verify"), ("Post", "cam.post")] {
                             if crate::ui_kit::button(ui, solidcraft_ui_text::tr_label(label), crate::ui_kit::Button::Small).clicked() {
                                 run = Some(id);
                             }

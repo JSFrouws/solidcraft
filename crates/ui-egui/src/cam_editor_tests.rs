@@ -437,3 +437,43 @@ fn round_stock_starts_with_extra_past_both_ends_so_a_face_has_something_to_cut()
     let v = super::tagged_default("mode", "relative_cylinder");
     assert!(v["start"].as_f64().is_some_and(|s| s > 0.0) && v["end"].as_f64().is_some_and(|e| e > 0.0), "{v}");
 }
+
+#[test]
+fn posting_a_part_that_fails_the_check_needs_a_tick_and_verify_shows_why() {
+    let mut h = Harness::new();
+    // A block 2 mm lower than its stock, with only a drilled hole to machine: its top is never cut.
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"})).unwrap();
+    h.app.run("solid.cylinder", json!({"diameter": 6, "height": 12, "base": [10, 10, -1], "operation": "cut", "targets": ["Block"]})).unwrap();
+    let drill = h
+        .app
+        .run("cam.tool.add", json!({"name": "6 mm drill", "kind": "drill", "diameter": 6, "flute_length": 40, "overall_length": 70}))
+        .unwrap()["id"]
+        .clone();
+    let stock = json!({"mode": "fixed_box", "min": [0, 0, 0], "max": [40, 30, 12]});
+    let setup = h.app.run("cam.setup.create", json!({"machine": "carvera", "stock": stock})).unwrap()["id"].as_u64().unwrap();
+    h.app.run("cam.operation.drill", json!({"setup": setup, "tool": drill, "geometry": {"source": "holes", "points": [[13, 10, 5]]}})).unwrap();
+    h.app.run("cam.generate", json!({})).unwrap();
+    crate::cam_editor::open_post(&mut h.app, Some(setup));
+    h.frames(20);
+    assert!(h.widget(tr("manufacture.field.allow_unverified")).is_some(), "the box is in the form");
+    h.step(&json!({"widget": "OK"})).unwrap();
+    h.frames(2);
+    let ed = h.app.cam_editor.as_ref().expect("the form stays open, with what is wrong");
+    let (text, error) = ed.message.clone().unwrap();
+    assert!(error && text.contains("unverified") && text.contains("no tool has been"), "{text}");
+    assert!(h.app.file_picker.is_none(), "no file is asked for");
+    let mut ticked = ed.draft.clone();
+    ticked["allow_unverified"] = json!(true);
+    h.app.run("cam.post", ticked).unwrap();
+    h.app.cam_editor = None;
+    // Verify Part: the workspace, the result's window and the coloured part.
+    h.app.start("cam.verify");
+    h.frames(5);
+    assert!(crate::manufacture_workspace::active(&h.app));
+    assert!(h.widget(tr("cam.verify.legend_left")).is_some());
+    let check = solidcraft_engine::cmd::cam_verify::shown(&h.app.session).cloned().unwrap();
+    assert!(!check.patches.is_empty());
+    // Leaving the workspace takes the colours away.
+    crate::manufacture_workspace::enter(&mut h.app, false).unwrap();
+    assert!(solidcraft_engine::cmd::cam_verify::shown(&h.app.session).is_none());
+}
