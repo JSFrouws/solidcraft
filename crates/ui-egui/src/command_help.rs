@@ -62,6 +62,7 @@ pub const DOCUMENTED: &[&str] = &[
     "cam.simulate.show",
     "cam.tool.add",
     "cam.tool.kit",
+    "cam.verify",
     "cam.workholding",
     "canvas.decal",
     "canvas.edit",

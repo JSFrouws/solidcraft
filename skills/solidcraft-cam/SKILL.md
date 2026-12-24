@@ -7,7 +7,7 @@ description: Use when machining a SolidCraft part through its MCP server or CLI 
 
 ## Overview
 Machining is a chain of `cam.*` commands run with `execute` or `batch`: tool → setup →
-operations → `cam.generate` → `cam.simulate` → `cam.post`. Every result carries a `notice`
+operations → `cam.generate` → `cam.simulate` → `cam.verify` → `cam.post`. Every result carries a `notice`
 (`status`, `values`, `issues` with stable `code`s and a `suggestion`); read it instead of
 guessing, and fix issues before posting. `docs/cam.md` is the reference.
 
@@ -118,10 +118,15 @@ top two and why; their fixtures and priorities decide a close call.
   with `progress` or `step` to watch the tool. The app switches to its Manufacture workspace
   (the MANUFACTURE tab and a panel listing tools, setups and operations) while the simulation
   shows. `cam.simulate.hide` afterwards.
+- `cam.verify {}` after the last setup: `result` must be `pass`. `untouched` means no operation
+  machines that place (its `faces` and `at` say where), `cut_short` that one stops early, `corner`
+  that a smaller tool is needed. `not_checked` is not a pass: say which operations were not followed.
 - `cam.notices {}` after any design change: `stale: true` means generate again.
 
 ## Finish
 `cam.post {setup, path: "part.nc"}` (post by the machine's axes; `post: grbl` for routers).
+It checks the finished part first and refuses one that fails or is out of date. Pass
+`allow_unverified: true` only when the user has seen what is wrong and says to post it anyway.
 Say which post and machine the program is for, and quote the notice's `lines` and `time_s`.
 
 ## Red flags
@@ -131,5 +136,6 @@ Say which post and machine the program is for, and quote the notice's `lines` an
 | "Guess the parameter name" | `cam.operation.kinds {type}`; read `unknown_parameter` issues. |
 | "The geometry is the whole stock" for a pocket | Pick the floor face (`faces` with a point on it) or the sketch. |
 | "Post straight after generate" | `cam.simulate` first: gouges and rapid collisions are errors. |
+| "Posting was refused, add `allow_unverified`" | Read why, fix it; the user decides, not you. |
 | "Tilted toolpath, 3-axis machine" | `cam.machine.set {setup, machine: trunnion_ac}` (or `four_axis_a`), post `fiveaxis`. |
 | "The design changed, toolpaths are fine" | `cam.notices`: stale toolpaths need `cam.generate`. |

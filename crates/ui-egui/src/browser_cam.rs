@@ -389,6 +389,7 @@ pub fn setup_items(_app: &SolveApp, id: u64) -> Vec<Item> {
         Item::action("cam.generate", "Generate", "cam").with(json!({"setup": id})),
         Item::action("cam.generate", "Regenerate All", "cam").with(json!({"setup": id, "all": true})),
         Item::action("cam.simulate.show", "Simulate", "play").with(json!({"setup": id, "progress": 0.0})),
+        Item::action("cam.verify", "Verify Part", "interference").with(json!({"setup": id})),
         Item::action("ui.camPost", "Post Process", "export").with(json!({"setup": id})),
         Item::sep(),
         Item::action("cam.setup.remove", "Delete", "delete").with(json!({"setup": id})),

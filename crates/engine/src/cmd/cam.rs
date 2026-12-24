@@ -24,6 +24,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb3, Mesh};
 
 use super::CommandSpec;
+use crate::schema::cam_verify::VerifyResult;
 use crate::{
     EngineError, Result, Session,
     params::{bad, bool_, num, str_, vec3},
@@ -62,6 +63,10 @@ pub struct CamCache {
     pub simulator: Option<SimulatorState>,
     /// What the viewport shows: the stock so far, the tool, the path.
     pub preview: Option<Arc<CamPreview>>,
+    /// The last `cam.verify` shown: the part coloured by how far it is off.
+    pub check: Option<Arc<super::cam_verify::CheckShown>>,
+    /// What `cam.post` last found when it checked the part.
+    pub posted_check: Option<super::cam_verify::PostedCheck>,
     /// Operations whose toolpaths are hidden in the viewport (the browser's eye). View state:
     /// not saved with the design and not undone.
     pub hidden: std::collections::BTreeSet<u64>,
@@ -321,13 +326,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo(),
     CommandSpec::new("cam.post", "Post Process", post).at("MANUFACTURE", "TOOLPATHS")
         .icon("export")
-        .params("setup?: id (default the only setup); post?: generic | grbl | fiveaxis | makera | mach3 (default the machine's own post, else by its axes); path?: write the G-code here (.nc); program?: name; line_numbers?: increment; canned_cycles?: bool: writes the setup's program through the machine's kinematics. Returns the G-code (when under 2 MB), line count and notice")
+        .params("setup?: id (default the only setup); post?: generic | grbl | fiveaxis | makera | mach3 (default the machine's own post, else by its axes); path?: write the G-code here (.nc); program?: name; line_numbers?: increment; canned_cycles?: bool; allow_unverified?: bool; allow_unknown_machine?: bool: first checks the finished part against the body (cam.verify) and refuses when it fails, or when a toolpath is missing or stale, unless allow_unverified: true; then writes the setup's program through the machine's kinematics. Returns the G-code (when under 2 MB), line count and notice")
         .noundo(),
     CommandSpec::new("cam.simulate.show", "Show Simulation", simulate_show).at("MANUFACTURE", "TOOLPATHS")
         .icon("play")
         .params("setup?: id (default the only setup); progress?: 0..1 of the program's time | time_s? | operation?: id with move?: index | step?: moves to advance from where the simulation stands; cell? (mm, default by the stock size); show_model?: bool (default false: the stock stands in for the bodies); show_path?: bool (default true; false shows the stock's surface alone): sweeps the stock to that moment and shows it in the viewport with the tool where it is and the path so far. Returns where it stands (progress, time_s, operation, move, tip, axis), the stock volume and the depth check (over_depth_moves, over_depth_worst; those moves are drawn red on the path). cam.simulate.hide ends it")
         .noundo(),
-    CommandSpec::new("cam.simulate.hide", "Hide Simulation", simulate_hide).icon("play").params("ends the simulation preview").noundo(),
+    CommandSpec::new("cam.simulate.hide", "Hide Simulation", simulate_hide).icon("play").params("ends the simulation preview and clears the colours of cam.verify").noundo(),
     CommandSpec::new("cam.post.list", "Post Processors", post_list).icon("export").params("lists the post processors").noundo(),
     CommandSpec::new("cam.notices", "CAM Notices", notices).at("MANUFACTURE", "INSPECT").icon("cam").params("setup?: id: every operation's notice from the last cam.generate, with stale: true when the design changed since").noundo(),
     CommandSpec::new("cam.analyze", "Analyse Part", analyze)
@@ -343,7 +348,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("cam.inspect", "Inspect Manufacturing", inspect).at("MANUFACTURE", "INSPECT").icon("cam").params("the manufacturing model in brief: tools, setups, operations, what is generated and what needs attention").noundo(),
 ];
 
-fn engine_err(cmd: &str, e: cam::CamError) -> EngineError {
+pub(super) fn engine_err(cmd: &str, e: cam::CamError) -> EngineError {
     match e {
         cam::CamError::Param(m) => bad(cmd, m),
         other => EngineError::Other(format!("{cmd}: {other}")),
@@ -1410,7 +1415,7 @@ fn chain_end_from(s: &Session, st: &Setup, start: u64) -> (u64, u64) {
 
 /// The setup a setup's stock comes from (`Stock::FromSetup`): the one named, or the one before
 /// it. It must come earlier in the sequence.
-fn previous_setup<'a>(s: &'a Session, st: &Setup) -> Result<Option<&'a Setup>> {
+pub(super) fn previous_setup<'a>(s: &'a Session, st: &Setup) -> Result<Option<&'a Setup>> {
     let Stock::FromSetup { setup } = st.stock else { return Ok(None) };
     let list = &s.doc.manufacture.setups;
     let here = list.iter().position(|x| x.id == st.id).unwrap_or(list.len());
@@ -1436,7 +1441,7 @@ pub fn setup_stock(s: &Session, id: u64) -> Option<(cam::setup::StockShape, Fram
     Some((stock_shape(s, st).ok()?, st.wcs))
 }
 
-fn stock_shape(s: &Session, st: &Setup) -> Result<cam::setup::StockShape> {
+pub(super) fn stock_shape(s: &Session, st: &Setup) -> Result<cam::setup::StockShape> {
     stock_shape_at(s, st, 0)
 }
 
@@ -1562,7 +1567,7 @@ fn chain_signature(s: &Session, prev: u64, op: &Operation, prev_generation: u64)
 
 /// Whether an operation's toolpath is stale: its signature now differs from the one it was
 /// generated with.
-fn is_stale(s: &Session, st: &Setup, op: u64, g: &Generated) -> bool {
+pub(super) fn is_stale(s: &Session, st: &Setup, op: u64, g: &Generated) -> bool {
     signatures(s, st).iter().find(|(id, _)| *id == op).is_none_or(|(_, sig)| *sig != g.signature)
 }
 
@@ -1758,7 +1763,7 @@ fn kind_description(name: &str) -> &'static str {
 
 /// The meshes of the setup's bodies (names, or every solid body not a fixture), tessellated to
 /// `tol`, in design coordinates.
-fn setup_meshes(s: &Session, st: &Setup, tol: f64, fixtures: bool) -> Result<Vec<(String, Arc<Mesh>)>> {
+pub(super) fn setup_meshes(s: &Session, st: &Setup, tol: f64, fixtures: bool) -> Result<Vec<(String, Arc<Mesh>)>> {
     let state = s.model.state();
     let mut out = Vec::new();
     for b in &state.bodies {
@@ -2743,6 +2748,19 @@ fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
                 .suggest(json!({"command": "cam.generate", "setup": id})),
         );
     }
+    let bare: std::collections::BTreeSet<&str> = st
+        .operations
+        .iter()
+        .filter(|o| o.enabled)
+        .filter_map(|o| s.doc.manufacture.tools.get(o.tool))
+        .filter(|t| super::cam_verify::holder_unknown(t))
+        .map(|t| t.name.as_str())
+        .collect();
+    if !bare.is_empty() {
+        let mut i = super::cam_verify::holder_issue(&bare);
+        i.severity = cam::Severity::Info;
+        notice.issue(i);
+    }
     let model_volume = meshes.iter().filter_map(|(_, m)| m.measure().volume.is_finite().then_some(m.measure().volume)).sum::<f64>();
     notice.value("model_volume_mm3", r3(model_volume));
     Ok(json!({"setup": id, "operations": ops_out, "total": total, "notice": notice.to_json(), "missing": missing}))
@@ -2789,10 +2807,33 @@ fn post(s: &mut Session, p: &Value) -> Result<Value> {
     if held.is_empty() {
         return Err(bad(cmd, "nothing to post: run cam.generate first"));
     }
+    // The finished part against the body, before anything is written.
+    let unverified_ok = bool_(p, "allow_unverified").unwrap_or(false);
+    let checked = super::cam_verify::before_post(s, id)?;
+    let checked_info = checked.notice["info"].as_str().unwrap_or("").to_string();
+    let refused = matches!(checked.result, VerifyResult::Fail | VerifyResult::OutOfDate);
+    if refused && !unverified_ok {
+        let why: Vec<&str> = checked.notice["issues"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|i| i["severity"] == "error")
+            .filter_map(|i| i["message"].as_str())
+            .collect();
+        return Err(bad(
+            cmd,
+            format!("unverified: {checked_info}. {}. See cam.verify; fix it, or pass allow_unverified: true to post it as it is", why.join("; ")),
+        ));
+    }
     let ops: Vec<cam::post::PostOperation> = held.iter().map(|(n, t, tp)| cam::post::PostOperation { name: n, tool: t, toolpath: tp }).collect();
     let tol = st.operations.iter().map(|o| o.tolerance).fold(0.01, f64::min);
     let prog = cam::post::post_program(&post, &st.machine, &program, &ops, tol).map_err(|e| engine_err(cmd, e))?;
     let mut notice = prog.notice.clone();
+    if refused {
+        notice.issue(Issue::warning("unverified", format!("posted although the check of the finished part did not pass: {checked_info}")));
+    } else if checked.result == VerifyResult::NotChecked {
+        notice.issue(Issue::warning("not_checked", checked_info));
+    }
     if !missing.is_empty() {
         notice.issue(
             Issue::warning("not_generated", format!("{} operation(s) were left out: no toolpath yet", missing.len()))
@@ -2820,7 +2861,7 @@ fn post(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let gcode = if prog.gcode.len() <= 2_000_000 { Some(prog.gcode.clone()) } else { None };
     Ok(
-        json!({"setup": id, "post": post.id, "machine": st.machine.name, "program": program, "lines": prog.lines, "bytes": prog.gcode.len(), "path": written, "gcode": gcode, "notice": notice.to_json(), "missing": missing}),
+        json!({"setup": id, "post": post.id, "machine": st.machine.name, "program": program, "lines": prog.lines, "bytes": prog.gcode.len(), "path": written, "gcode": gcode, "notice": notice.to_json(), "missing": missing, "verified": checked.result}),
     )
 }
 
@@ -3047,6 +3088,7 @@ fn simulate_show(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let stock_volume = sim.stock.volume();
     let triangles = preview.stock.triangles.len();
+    s.cam.check = None;
     s.cam.preview = Some(Arc::new(preview));
     let mut notice = Notice::new(format!(
         "simulation at {:.0} % ({:.0} s of {:.0} s), {}",
@@ -3096,7 +3138,7 @@ fn transform_mesh_full(m: &Mesh, f: &dyn Fn(Vec3) -> Vec3, g: &dyn Fn(Vec3) -> V
 }
 
 fn simulate_hide(s: &mut Session, _p: &Value) -> Result<Value> {
-    let was = s.cam.preview.take().is_some();
+    let was = s.cam.preview.take().is_some() | s.cam.check.take().is_some();
     s.cam.simulator = None;
     Ok(json!({"hidden": was}))
 }
@@ -3339,6 +3381,6 @@ fn inspect(s: &mut Session, _p: &Value) -> Result<Value> {
         "setups": m.setups.iter().map(|st| setup_json(s, st)).collect::<Vec<_>>(),
         "bodies": bodies,
         "attention": attention,
-        "workflow": ["cam.machine.list (name the machine first)", "cam.tool.add", "cam.setup.create {machine}", "cam.operation.add (cam.operation.kinds lists the kinds)", "cam.generate", "cam.simulate", "cam.post"],
+        "workflow": ["cam.machine.list (name the machine first)", "cam.tool.add", "cam.setup.create {machine}", "cam.operation.add (cam.operation.kinds lists the kinds)", "cam.generate", "cam.simulate", "cam.verify (the finished part against the body)", "cam.post"],
     }))
 }

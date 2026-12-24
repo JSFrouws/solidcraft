@@ -6,6 +6,8 @@
 use serde_json::json;
 
 use crate::SolveApp;
+use solidcraft_engine::cmd::cam_verify::Shade;
+use solidcraft_engine::schema::cam_verify::VerifyResult;
 use solidcraft_theme::Tokens;
 
 /// Playback state, kept in egui's frame data (not part of the design).
@@ -24,7 +26,71 @@ fn state_id() -> egui::Id {
     egui::Id::unique("sc_cam_sim_playback")
 }
 
+/// The colour of a shade of the checked part.
+pub(crate) fn shade_color(t: &Tokens, shade: Shade) -> egui::Color32 {
+    match shade {
+        Shade::LeftLittle => t.warning.lerp_to_gamma(t.body, 0.55),
+        Shade::Left => t.warning.lerp_to_gamma(t.body, 0.2),
+        Shade::LeftMuch => t.warning.lerp_to_gamma(t.error, 0.35),
+        Shade::OverLittle => t.error.lerp_to_gamma(t.body, 0.4),
+        Shade::Over => t.error,
+        Shade::OnPurpose => t.accent,
+        Shade::NotChecked => t.text_dim,
+    }
+}
+
+/// The result of `cam.verify` while its colours are shown: the verdict, what is wrong and where,
+/// and what the colours mean.
+fn show_check(app: &mut SolveApp, ctx: &egui::Context) {
+    use solidcraft_ui_text::tr;
+    let Some(check) = solidcraft_engine::cmd::cam_verify::shown(&app.session).cloned() else { return };
+    let t = Tokens::get();
+    let reply = &check.reply;
+    let (verdict, color) = match reply.result {
+        VerifyResult::Pass => (tr("cam.verify.pass"), t.agent_ok),
+        VerifyResult::Fail => (tr("cam.verify.fail"), t.error),
+        VerifyResult::NotChecked => (tr("cam.verify.not_checked"), t.warning),
+        VerifyResult::OutOfDate => (tr("cam.verify.out_of_date"), t.error),
+    };
+    let area = ctx.content_rect();
+    let closed = crate::ui_kit::Window::new(egui::Id::unique("sc_cam_verify"), "ws_manufacture", solidcraft_ui_text::tr_label("Verify Part"))
+        // Down at the side, off the part it reports on.
+        .placed(egui::Align2::LEFT_BOTTOM, egui::pos2(area.left() + t.space_24 * 11.0, area.bottom() - t.space_24 * 3.0))
+        .show_body(ctx, |ui| {
+            ui.label(egui::RichText::new(verdict).color(color).strong());
+            for i in reply.notice["issues"].as_array().into_iter().flatten() {
+                let Some(text) = i["message"].as_str() else { continue };
+                let color = match i["severity"].as_str() {
+                    Some("error") => t.error,
+                    Some("warning") => t.warning,
+                    _ => t.text_dim,
+                };
+                ui.add(egui::Label::new(egui::RichText::new(text).color(color).small()).wrap());
+            }
+            ui.add_space(t.space_8);
+            for (shades, text) in [
+                (&[Shade::LeftLittle, Shade::Left, Shade::LeftMuch][..], "cam.verify.legend_left"),
+                (&[Shade::OverLittle, Shade::Over][..], "cam.verify.legend_over"),
+                (&[Shade::OnPurpose][..], "cam.verify.legend_purpose"),
+                (&[Shade::NotChecked][..], "cam.verify.legend_not_checked"),
+            ] {
+                if check.patches.iter().any(|p| shades.contains(&p.0)) {
+                    ui.horizontal(|ui| {
+                        for s in shades {
+                            ui.label(egui::RichText::new("■").color(shade_color(&t, *s)));
+                        }
+                        ui.label(egui::RichText::new(tr(text)).small());
+                    });
+                }
+            }
+        });
+    if closed {
+        let _ = app.run("cam.simulate.hide", json!({}));
+    }
+}
+
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    show_check(app, ctx);
     let Some(preview) = app.session.cam.preview.clone() else {
         ctx.data_mut(|d| d.remove::<Playback>(state_id()));
         return;

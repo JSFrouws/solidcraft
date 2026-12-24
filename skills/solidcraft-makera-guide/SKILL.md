@@ -120,6 +120,9 @@ Turn each issue into one plain sentence and fix it, or ask when it is their choi
 | `stale` | "Something above it changed; it needs regenerating." | `cam.generate {}` |
 | `gouge`, `gouge_move` (from simulate) | "The tool cuts into the finished part here." | Never post; fix it first |
 | `rapid_collision`, `shank_collision`, `holder_collision`, `fixture_collision` | "The tool or holder would hit material or a clamp." | Never post; raise heights or change the plan |
+| `untouched`, `cut_short` (from verify) | "There is still material here that your model does not have." | Add or fix the operation; if it is meant, let them say so |
+| `corner` | "The tool is too big to get into this corner." | A smaller tool, or a rounder corner in the model |
+| `holder_not_checked` | "Nobody told me how wide the tool holder is, so I cannot see whether it hits anything." | Ask, and set `holder_diameter` and `overall_length` |
 | `no_laser` | "This machine has no laser module." | Use a machine preset with the laser |
 
 ## 6. Simulate before anything else
@@ -128,7 +131,9 @@ Turn each issue into one plain sentence and fix it, or ask when it is their choi
    left above the part: after the finish it should be small; say where it is if it is not.
 2. Show them: `cam.simulate.show {"progress":0.5}` and `cam.simulate.show {"progress":1}`, each
    followed by `screenshot {"source":"model"}`. Point out what each operation did.
-3. Tell them the run time (`time_s` from `cam.generate`) in minutes, and which tool changes
+3. `cam.verify {}`: the finished part against the model. Show the colours with a screenshot and say
+   what each place that is off means. Only `pass` is a pass.
+4. Tell them the run time (`time_s` from `cam.generate`) in minutes, and which tool changes
    they will be asked for.
 
 ## 7. Post, and how to run it

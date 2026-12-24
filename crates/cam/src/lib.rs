@@ -18,6 +18,7 @@
 //! - [`ops`]: the operations, each a parameter struct and a generator.
 //! - [`machine`]: kinematics, inverse kinematics and linearisation for 4/5-axis machines.
 //! - [`simulate`]: Z-map stock removal, gouge, rest material and collision checks.
+//! - [`verify`]: the finished part against the body.
 //! - [`post`]: G-code output.
 //! - [`setup`]: the manufacturing model a design stores: tools, setups, operations.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -47,6 +48,7 @@ pub mod simulate;
 
 pub mod tool;
 pub mod toolpath;
+pub mod verify;
 pub mod workholding;
 
 pub use frame::Frame;

@@ -610,6 +610,7 @@ fn base_scene_key(app: &SolveApp) -> u64 {
     // The machining simulation's preview is a fresh `Arc` per `cam.simulate.show`; the drawn
     // toolpaths change with the workspace, their eyes and each regenerated toolpath.
     app.session.cam.preview.as_ref().map(|p| std::sync::Arc::as_ptr(p) as usize).hash(&mut h);
+    solidcraft_engine::cmd::cam_verify::shown(&app.session).map(|c| std::sync::Arc::as_ptr(c) as usize).hash(&mut h);
     app.session.cam.hidden.hash(&mut h);
     if crate::manufacture_workspace::active(app) {
         for (id, g, _) in solidcraft_engine::cmd::cam::shown_toolpaths(&app.session) {
@@ -1574,6 +1575,16 @@ fn cam_scene(sc: &mut GpuScene, app: &SolveApp) {
             }
         }
     }
+    // The checked part (`cam.verify`), coloured by how far it is off.
+    if let Some(c) = solidcraft_engine::cmd::cam_verify::shown(s) {
+        let right = c4(tk.body.lerp_to_gamma(tk.agent_ok, 0.45));
+        for (_, m) in &c.bodies {
+            mesh_tris(sc, m, right, true, |_| true);
+        }
+        for (shade, m) in &c.patches {
+            mesh_tris(sc, m, c4(crate::cam_panel::shade_color(&tk, *shade)), true, |_| true);
+        }
+    }
     // Machining simulation (`cam.simulate.show`): the stock as cut so far, the tool where it
     // stands, the path made (accent) and the path to come (faint).
     if let Some(p) = &s.cam.preview {
@@ -1759,7 +1770,7 @@ fn body_scene(
     // keep every shown body, so a scene of some of them (a drag drawn as a layer) leaves the
     // others' slots and looks as they were.
     // A machining simulation that hides the model stands in for its bodies.
-    let sim_hidden: Vec<String> = app.session.cam.preview.as_ref().filter(|p| p.hide_model).map(|p| p.bodies.clone()).unwrap_or_default();
+    let sim_hidden: Vec<String> = solidcraft_engine::cmd::cam_verify::stood_in_for(&app.session);
     let visible = |b: &&solidcraft_engine::doc::ModelBody| {
         app.body_visible(&b.name) && !app.preview.effective_replaced().contains(&b.name) && !sim_hidden.contains(&b.name)
     };
@@ -5056,7 +5067,7 @@ pub(crate) fn build_highlight(app: &SolveApp) -> GpuScene {
         return sc;
     }
     // A machining simulation stands in for these bodies: nothing of them is lit.
-    let sim_hidden: Vec<String> = app.session.cam.preview.as_ref().filter(|p| p.hide_model).map(|p| p.bodies.clone()).unwrap_or_default();
+    let sim_hidden: Vec<String> = solidcraft_engine::cmd::cam_verify::stood_in_for(&app.session);
     let sel: Vec<Sel> =
         sel.into_iter().filter(|x| !matches!(x, Sel::Body { name } | Sel::Face { body: name, .. } if sim_hidden.contains(name))).collect();
     let mut feedback = GpuScene { palette: std::sync::Arc::new((*sc.palette).clone()), ..Default::default() };
