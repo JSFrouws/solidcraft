@@ -1097,17 +1097,23 @@ impl SimulationReport {
             n.value("hidden_area_mm2", r3(self.hidden_area_mm2));
         }
         if let Some(p) = self.hidden_at.filter(|_| self.hidden_area_mm2 > UNCUT_WARN_MM2) {
-            n.issue(
+            let what = format!(
+                "{:.0} mm² of the part's surface lies under its own overhangs, as at x {:.2}, y {:.2}, z {:.2}: no tool along z reaches it",
+                self.hidden_area_mm2, p.x, p.y, p.z
+            );
+            // Tilted moves are not cut out of the stock here, so whether they reach it is not known.
+            let issue = if self.checked_moves == 0 {
                 Issue::warning(
                     "undercut",
-                    format!(
-                        "{:.0} mm² of the part's surface lies under its own overhangs, as at x {:.2}, y {:.2}, z {:.2}: no tool along z reaches it, \
-                         so this setup leaves it uncut; a setup from another side, a tilted tool or an undercut cutter reaches it",
-                        self.hidden_area_mm2, p.x, p.y, p.z
-                    ),
+                    format!("{what}, so this setup leaves it uncut; a setup from another side, a tilted tool or an undercut cutter reaches it"),
                 )
-                .suggest(serde_json::json!({"hidden_at": [r3(p.x), r3(p.y), r3(p.z)]})),
-            );
+            } else {
+                Issue::info(
+                    "undercut",
+                    format!("{what}; the setup's {} moves with a tilted tool may, which this check does not follow", self.checked_moves),
+                )
+            };
+            n.issue(issue.suggest(serde_json::json!({"hidden_at": [r3(p.x), r3(p.y), r3(p.z)]})));
         }
         if self.rapid_collisions > 0 {
             n.issue(

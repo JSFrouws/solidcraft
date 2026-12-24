@@ -4208,3 +4208,49 @@ fn grid_wedge(cell: f64) -> Vec<Vec<Vec2>> {
     }
     map.contours(0.5)
 }
+
+#[test]
+fn a_default_step_is_never_refused_for_a_coarse_tolerance() {
+    // Left at 0, a finishing step is a tenth of the tool: 0.1 mm for a 1 mm ball, finer than a
+    // tolerance of 0.15 mm. That was refused as a step the user never typed.
+    let mesh = DropMesh::new(&box_mesh(Vec3::new(0.0, 0.0, 0.0), Vec3::new(8.0, 8.0, 2.0)));
+    let tool = ball(1.0);
+    let run = |v: serde_json::Value| {
+        let mut ctx = ctx_3d(&tool, &mesh, heights(3.0, 0.0));
+        ctx.tolerance = 0.15;
+        generate(&op(serde_json::from_value(v).unwrap()), &ctx)
+    };
+    for ty in ["contour3d", "scallop", "morphed_spiral", "steep_shallow", "pocket3d", "adaptive3d"] {
+        let (tp, _) = run(serde_json::json!({ "type": ty })).unwrap_or_else(|e| panic!("{ty}: {e}"));
+        assert!(tp.moves.iter().any(|m| m.is_cutting()), "{ty}: nothing is cut");
+    }
+    // A step that was typed and is finer than the tolerance still is.
+    for (ty, step) in [
+        ("contour3d", "stepdown"),
+        ("scallop", "stepover"),
+        ("morphed_spiral", "stepover"),
+        ("steep_shallow", "steep_stepdown"),
+        ("pocket3d", "stepdown"),
+    ] {
+        let e = run(serde_json::json!({ "type": ty, step: 0.1 })).map(|_| ()).unwrap_err();
+        assert!(e.to_string().contains("finer than the tolerance"), "{ty}: {e}");
+    }
+}
+
+#[test]
+fn an_undercut_beside_tilted_moves_is_not_said_to_stay_uncut() {
+    // The check knows only what a tool along z reaches: with tilted moves in the setup it cannot
+    // say that the surface stays uncut.
+    let report = |checked_moves| crate::simulate::SimulationReport {
+        hidden_area_mm2: 50.0,
+        hidden_at: Some(Vec3::new(1.0, 2.0, 3.0)),
+        checked_moves,
+        ..Default::default()
+    };
+    for (tilted, severity) in [(0, crate::notice::Severity::Warning), (7, crate::notice::Severity::Info)] {
+        let n = report(tilted).notice();
+        let i = n.issues.iter().find(|i| i.code == "undercut").unwrap();
+        assert_eq!(i.severity, severity, "{tilted} tilted moves: {}", i.message);
+        assert_eq!(i.message.contains("leaves it uncut"), tilted == 0, "{}", i.message);
+    }
+}

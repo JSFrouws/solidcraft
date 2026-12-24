@@ -158,7 +158,8 @@ sees the part from above, so the setup's total also gives `hidden_area_mm2`: the
 facing the setup (up or sideways) with the part's own material straight over it, as under a
 tilted pillar. No tool along z reaches it. A face another body stands on does not count: it is
 inside the part. Over 4 mm², the notice warns with `undercut` and
-says where. During
+says where; when the setup has moves with a tilted tool, which may reach it and are not followed
+here, that is an info issue. During
 `cam.generate` the same stock is carried from operation to operation, so an operation with
 `rest_machining: true` only cuts where material is left.
 

@@ -1907,3 +1907,35 @@ fn the_undercut_warning_leaves_ordinary_parts_alone() {
     }
     assert!((drilled.0 - std::f64::consts::PI * 4.0 * 40.0).abs() < 60.0 && drilled.1, "{all}");
 }
+
+#[test]
+fn an_undercut_warning_allows_for_a_tilted_operation_in_the_setup() {
+    // A slot in the front of a block, 10 mm deep, its floor out of reach from above.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 7, "corner": [-10, -10, 6], "operation": "cut", "targets": ["Block"]}));
+    let tool = add_flat(&mut s, 6.0);
+    let setup = run(
+        &mut s,
+        "cam.setup.create",
+        json!({"name": "Top", "machine": {"preset": "trunnion_ac", "work_area": [500, 400, 300], "spindle_rpm_max": 20000}}),
+    )["id"]
+        .clone();
+    let undercut = |s: &mut Session| {
+        let sim = run(s, "cam.simulate", json!({"setup": setup}));
+        let issues = sim["notice"]["issues"].as_array().cloned().unwrap_or_default();
+        issues.iter().find(|i| i["code"] == "undercut").map(|i| i["severity"].as_str().unwrap_or("").to_string())
+    };
+    assert_eq!(undercut(&mut s).as_deref(), Some("warning"));
+    // The slot milled from the front, in the same setup.
+    run(
+        &mut s,
+        "cam.operation.add",
+        json!({"setup": setup, "type": "pocket2d", "tool": tool, "orientation": {"origin": [0, 0, 0], "z": [0, -1, 0], "x": [1, 0, 0]},
+            "geometry": {"source": "loops", "loops": [[[-5, 6], [45, 6], [45, 13], [-5, 13]]]},
+            "heights": {"bottom": {"from": "model_top", "offset": -10}}}),
+    );
+    let g = run(&mut s, "cam.generate", json!({"setup": setup}));
+    assert_ne!(g["setups"][0]["operations"][0]["status"], "error", "{g}");
+    assert_eq!(undercut(&mut s).as_deref(), Some("info"));
+}

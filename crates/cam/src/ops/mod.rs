@@ -915,10 +915,14 @@ pub fn levels(top: f64, bottom: f64, stepdown: f64) -> Result<Vec<f64>> {
     Ok((1..=n as usize).map(|k| top - step * k as f64).collect())
 }
 
-/// A stepdown or stepover (`what`) no finer than the tolerance: passes closer than that cut
-/// nothing new, and each level or ring of a 3D operation reads the whole part, so a micron
-/// step runs for minutes (12000 levels over 12 mm; 6000 rings across a 12 mm circle).
-pub fn not_finer_than_tolerance(what: &str, step: f64, tolerance: f64) -> Result<f64> {
+/// The stepdown or stepover (`what`) to use, never finer than the tolerance: passes closer than
+/// that cut nothing new, and each level or ring of a 3D operation reads the whole part, so a
+/// micron step runs for minutes (12000 levels over 12 mm; 6000 rings across a 12 mm circle). A
+/// `step` that was asked for and is finer is refused; `default`, for a step left at 0, is raised.
+pub fn step_or_default(what: &str, step: f64, default: f64, tolerance: f64) -> Result<f64> {
+    if !(step > 0.0) {
+        return Ok(default.max(tolerance));
+    }
     if step < tolerance {
         return Err(CamError::Param(format!(
             "a {what} of {step} mm is finer than the tolerance ({tolerance} mm): passes that close cut nothing new; use a {what} of at least the tolerance"

@@ -49,6 +49,7 @@ category's panel) and a `type` of `cam.operation.add`.
 The Z-level operations (`pocket3d`, `adaptive3d`, `contour3d`, `steep_shallow`), `scallop` and
 `morphed_spiral` refuse a stepdown or stepover finer than the tolerance: passes that close cut
 nothing new, and each level or ring reads the whole part, so a micron step runs for minutes.
+A step left at 0 is never refused: its default is raised to the tolerance where it is finer.
 `morphed_spiral` also refuses a stepover whose turns would pass the move limit before it
 makes them. `radial` samples each ray only where it crosses the boundary.
 

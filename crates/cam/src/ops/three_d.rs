@@ -512,7 +512,7 @@ fn pocket3d(
         LevelMotion::Rings { .. } => default_stepover(tool, false),
         LevelMotion::Adaptive { .. } => tool.diameter * 0.2,
     };
-    let stepdown = super::not_finer_than_tolerance("stepdown", if stepdown > 0.0 { stepdown } else { tool.diameter * 0.5 }, ctx.tolerance)?;
+    let stepdown = super::step_or_default("stepdown", stepdown, tool.diameter * 0.5, ctx.tolerance)?;
     let min_r = match motion {
         LevelMotion::Adaptive { min_r, .. } if min_r > 0.0 => min_r,
         _ => tool.radius() * 0.5,
@@ -1099,7 +1099,7 @@ fn waterline(
 ) -> Result<(Toolpath, Notice)> {
     let tool = ctx.tool;
     let vtool = ctx.virtual_tool();
-    let stepdown = super::not_finer_than_tolerance("stepdown", if stepdown > 0.0 { stepdown } else { default_stepover(tool, true) }, ctx.tolerance)?;
+    let stepdown = super::step_or_default("stepdown", stepdown, default_stepover(tool, true), ctx.tolerance)?;
     let built;
     let surf = match surface {
         Some(s) => s,
@@ -1214,7 +1214,7 @@ fn scallop(op: &Operation, ctx: &Context, stepover: f64, direction: Direction) -
 pub(crate) fn scallop_with(op: &Operation, ctx: &Context, stepover: f64, direction: Direction, rule: ScallopRule) -> Result<(Toolpath, Notice)> {
     let tool = ctx.tool;
     let vtool = ctx.virtual_tool();
-    let stepover = super::not_finer_than_tolerance("stepover", if stepover > 0.0 { stepover } else { default_stepover(tool, true) }, ctx.tolerance)?;
+    let stepover = super::step_or_default("stepover", stepover, default_stepover(tool, true), ctx.tolerance)?;
     let boundary = ctx.boundary()?;
     let floor = ctx.heights.bottom.min(ctx.model_z().0) - 1.0;
     let (bottom, top) = (ctx.heights.bottom, ctx.heights.top.max(ctx.heights.bottom));
@@ -1763,7 +1763,7 @@ fn ray_through(c: Vec2, dir: Vec2, b: &Aabb2) -> Option<(f64, f64)> {
 fn morphed_spiral(op: &Operation, ctx: &Context, stepover: f64) -> Result<(Toolpath, Notice)> {
     let tool = ctx.tool;
     let vtool = ctx.virtual_tool();
-    let stepover = super::not_finer_than_tolerance("stepover", if stepover > 0.0 { stepover } else { default_stepover(tool, true) }, ctx.tolerance)?;
+    let stepover = super::step_or_default("stepover", stepover, default_stepover(tool, true), ctx.tolerance)?;
     let surf = Surface::build(ctx, &vtool)?;
     // Each area's spiral has about (half its narrower side / stepover) turns of (its edge /
     // step) points: refused before the rings are made when they add up past the move limit.
