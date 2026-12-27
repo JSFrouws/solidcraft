@@ -3686,6 +3686,89 @@ fn an_over_cut_asked_for_is_no_gouge() {
     }
 }
 
+/// The stock round `mesh` and the mesh's height map on its grid, as `cam.simulate` has them.
+fn stock_round(mesh: &DropMesh) -> (StockMap, crate::heightmap::HeightMap) {
+    let (lo, hi) = (mesh.bounds.min, mesh.bounds.max);
+    let shape = StockShape::Box { min: Vec3::new(lo.x - 2.0, lo.y - 2.0, lo.z), max: Vec3::new(hi.x + 2.0, hi.y + 2.0, hi.z + 2.0) };
+    let stock = StockMap::new(&shape, crate::simulate::stock_cell(&shape, 0.05).unwrap()).unwrap();
+    let model = model_map(mesh, &stock.map, lo.z - 1.0);
+    (stock, model)
+}
+
+#[test]
+fn stock_cut_as_deep_as_the_operation_was_asked_to_is_no_gouge() {
+    // The columns of the stock are judged by the operation that cut them, as its moves are.
+    let mesh = DropMesh::new(&dome_on_a_slab());
+    let (fresh, model) = stock_round(&mesh);
+    let cells = |tool: &Tool, tp: &Toolpath, a: CutAllowance| {
+        let mut stock = fresh.clone();
+        let rep = crate::simulate::simulate_operation(&mut stock, tool, tp, None, Some(&model), None, None, 0.05, &a).unwrap();
+        // The stepping simulator says the same.
+        let ops = vec![SimOperation { id: 1, name: "finish".into(), tool: tool.clone(), toolpath: std::sync::Arc::new(tp.clone()) }];
+        let mut show = Simulator::with_stock(StockShape::Box { min: Vec3::ZERO, max: Vec3::ZERO }, fresh.clone(), ops, 1000.0).unwrap();
+        show.check_against(model.clone(), vec![a]);
+        for half in [0.5, 1.0] {
+            show.seek(show.cursor_at_fraction(half)).unwrap();
+        }
+        assert_eq!(show.gouge_mesh().tri_face.iter().filter(|f| **f == 0).count() / 2, rep.gouge_cells);
+        (rep.gouge_cells, rep.gouge_max_mm)
+    };
+    let mut dipped = 0;
+    for tool in [flat(6.0), ball(6.0)] {
+        for ty in ["parallel", "contour3d", "scallop"] {
+            for (tolerance, radial, axial) in [(0.1, 0.0, 0.0), (0.2, 0.0, 0.0), (0.01, -0.3, 0.0), (0.01, 0.0, -0.3), (0.01, -0.3, -0.3)] {
+                let kind: OpKind = serde_json::from_value(serde_json::json!({ "type": ty })).unwrap();
+                let mut ctx = ctx_3d(&tool, &mesh, heights(mesh.bounds.max.z + 2.0, 0.0));
+                (ctx.tolerance, ctx.stock_to_leave_radial, ctx.stock_to_leave_axial) = (tolerance, radial, axial);
+                let (tp, _) = generate(&op(kind), &ctx).unwrap();
+                let what = format!("{ty}, {:?}, tolerance {tolerance}, to leave {radial} {axial}", tool.kind);
+                let plain = cells(&tool, &tp, CutAllowance::default());
+                dipped += usize::from(plain.0 > 0);
+                let asked = cells(&tool, &tp, CutAllowance { tolerance, radial, axial });
+                assert_eq!(asked, (0, 0.0), "{what}: without the allowance {plain:?}");
+            }
+        }
+    }
+    assert!(dipped >= 24, "only {dipped} of the 30 cut below the model");
+}
+
+#[test]
+fn stock_cut_deeper_than_its_own_operation_was_asked_to_stays_a_gouge() {
+    // Level passes over a 20 mm block's top, 10 mm high.
+    let mesh = DropMesh::new(&box_mesh(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)));
+    let coarse = CutAllowance { tolerance: 0.2, ..Default::default() };
+    let fine = CutAllowance { tolerance: 0.01, ..Default::default() };
+    let axial = CutAllowance { tolerance: 0.01, axial: -0.3, ..Default::default() };
+    let radial = CutAllowance { tolerance: 0.01, radial: -0.3, ..Default::default() };
+    let tool = flat(6.0);
+    let run = |passes: &[(f64, CutAllowance)]| {
+        let (mut stock, model) = stock_round(&mesh);
+        let mut last = (0, 0.0);
+        for (deep, allow) in passes {
+            let mut tp = Toolpath::new();
+            tp.rapid(Vec3::new(-6.0, 10.0, 10.0 - deep)).unwrap();
+            tp.cut(Vec3::new(26.0, 10.0, 10.0 - deep), 500.0).unwrap();
+            let r = crate::simulate::simulate_operation(&mut stock, &tool, &tp, None, Some(&model), None, None, 0.05, allow).unwrap();
+            last = (r.gouge_cells, r.gouge_max_mm);
+        }
+        // What the whole program left, as `cam.simulate` sums it up.
+        let end = simulate(&mut stock, &tool, &Toolpath::new(), None, Some(&model), None, None, 0.05).unwrap();
+        assert_eq!((end.gouge_cells, end.gouge_max_mm), last);
+        last
+    };
+    // One pass: 2 x 0.2 mm and 0.05 mm for the facets, or 0.3 mm asked for and 0.1 mm.
+    for (allow, right, wrong) in [(fine, 0.04, 0.06), (coarse, 0.43, 0.47), (axial, 0.38, 0.42), (radial, 0.08, 0.12)] {
+        assert_eq!(run(&[(right, allow)]).0, 0, "{right} mm with {allow:?}");
+        let (n, deep) = run(&[(wrong, allow)]);
+        assert!(n > 0 && close(deep, wrong, 1e-6), "{wrong} mm with {allow:?}: {n} cells, {deep}");
+    }
+    // A coarse pass does not excuse what a fine one cut before it, nor what one cuts after it.
+    assert!(run(&[(0.3, fine), (0.31, coarse)]).0 > 0, "a fine operation's gouge is hidden by a coarse pass");
+    assert!(run(&[(0.3, coarse), (0.31, fine)]).0 > 0, "a fine operation's gouge is hidden under a coarse pass");
+    // A fine pass that takes nothing more leaves the coarse one's work as it was judged.
+    assert_eq!(run(&[(0.3, coarse), (0.0, fine)]).0, 0);
+}
+
 #[test]
 fn no_3d_operation_is_reported_as_cutting_into_the_model() {
     // 3D operations with each kind of end mill, on smooth, boxy and bumpy parts. (A bull nose
@@ -4380,6 +4463,36 @@ fn horizontal_cuts_narrow_ledges_and_the_whole_of_a_nearly_flat_floor() {
     for p in &cuts {
         let under = 1.0 + 0.05 * (p.x + 3.0).clamp(0.0, 40.0) / 40.0;
         assert!(p.z >= under - 0.002, "{:.3} mm into the floor at {p:?}", under - p.z);
+    }
+}
+
+#[test]
+fn horizontal_turns_a_walls_corner_without_nicking_it() {
+    // A ledge beside a wall, cut past both ends of the wall: round the wall's corners the edge of
+    // the flat area crossed the map's cells and took the tool into them. The wall stands at
+    // several places in a cell, straight and turned.
+    for (width, turn) in [(0.8, 0.0), (1.2, 0.0), (3.07, 0.0), (8.13, 0.0), (3.0, 0.3)] {
+        let mut part = merged(vec![
+            box_mesh(Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 30.0, 5.0)),
+            box_mesh(Vec3::new(width, 0.0, 5.0), Vec3::new(40.0, 30.0, 15.0)),
+        ]);
+        let (sin, cos) = f64::sin_cos(turn);
+        for p in part.positions.iter_mut() {
+            (p.x, p.y) = (p.x * cos - p.y * sin, p.x * sin + p.y * cos);
+        }
+        let mesh = DropMesh::new(&part);
+        for tool in [flat(6.0), ball(6.0)] {
+            for tolerance in [0.01, 0.05] {
+                let mut ctx = ctx_3d(&tool, &mesh, heights(15.0, 0.0));
+                ctx.tolerance = tolerance;
+                let (tp, _) = generate(&op(OpKind::Horizontal { stepover: 2.0, direction: Default::default() }), &ctx).unwrap();
+                // (A ball cannot stand on the narrow ledges without rolling off them.)
+                let cut = tp.moves.iter().any(|m| m.kind == MoveKind::Cut && (m.to.z - 5.0).abs() < tolerance);
+                assert!(cut || tool.kind == ToolKind::BallEnd, "the {width} mm ledge is not cut");
+                let (_, worst) = crate::simulate::move_gouges(&mesh, &tool, &tp, None, tolerance * 0.25, &CutAllowance::default());
+                assert!(worst.is_none(), "{width} mm ledge turned {turn}, {:?} at {tolerance}: {worst:?}", tool.kind);
+            }
+        }
     }
 }
 

@@ -27,6 +27,10 @@ pub struct StockMap {
     /// The bottom of the material in each cell, when it is not `bottom` everywhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floor: Option<HeightMap>,
+    /// The columns cut below the model no further than the operation that cut them was asked
+    /// to ([`StockMap::allow`]): [`gouges`] leaves them out. `None`: none are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed: Option<Vec<bool>>,
 }
 
 impl StockMap {
@@ -74,7 +78,7 @@ impl StockMap {
                 }
             }
         }
-        Ok(StockMap { map, bottom, floor: None })
+        Ok(StockMap { map, bottom, floor: None, allowed: None })
     }
 
     /// The bottom of the material in cell (`i`, `j`).
@@ -190,7 +194,31 @@ impl StockMap {
         if !bottom.is_finite() {
             return Err(CamError::Geometry("the earlier setup leaves no material".into()));
         }
-        Ok((StockMap { map, bottom, floor: Some(floor) }, true))
+        Ok((StockMap { map, bottom, floor: Some(floor), allowed: None }, true))
+    }
+
+    /// Marks the columns an operation has cut below `model` as it was asked to. `before` are the
+    /// stock's heights when it started. Each column is judged by the operation that cut it, so a
+    /// coarse finish does not let a fine one cut as deep, and a column an earlier operation cut
+    /// too deep stays a gouge whatever cuts it later.
+    pub fn allow(&mut self, before: &[f64], model: &HeightMap, tol: f64, allow: &CutAllowance) {
+        let plain = allow.is_plain(tol);
+        if plain && self.allowed.is_none() {
+            return;
+        }
+        let nx = self.map.nx.max(1);
+        let mut allowed = self.allowed.take().unwrap_or_else(|| vec![false; self.map.z.len()]);
+        for (k, ((s, b), mz)) in self.map.z.iter().zip(before).zip(&model.z).enumerate() {
+            // Only the columns this operation lowered, below the model.
+            if !(s < b && *s < mz - tol) {
+                continue;
+            }
+            if let Some(a) = allowed.get_mut(k) {
+                let was_right = *b >= mz - tol || *a;
+                *a = was_right && !plain && *s >= allow.lowest(model, k % nx, k / nx, tol);
+            }
+        }
+        self.allowed = Some(allowed);
     }
 
     /// Sweeps a 3-axis cut from `a` to `b` (tip positions) with `tool`.
@@ -547,7 +575,8 @@ pub fn model_map(model: &DropMesh, grid: &HeightMap, floor: f64) -> HeightMap {
 
 /// The stock map's columns cut below the model's surface (gouges): each column and how deep
 /// (mm). On a near-vertical wall the model's height is ambiguous within a cell, so a cell is a
-/// gouge only when its neighbours agree it lies on the surface.
+/// gouge only when its neighbours agree it lies on the surface. Columns no deeper than their
+/// operation was asked to go ([`StockMap::allow`]) are not gouges.
 pub fn gouges(stock: &StockMap, model: &HeightMap, tol: f64) -> Vec<(usize, usize, f64)> {
     let nx = stock.map.nx;
     let mut out = Vec::new();
@@ -557,7 +586,8 @@ pub fn gouges(stock: &StockMap, model: &HeightMap, tol: f64) -> Vec<(usize, usiz
         }
         let d = s - mz;
         let (i, j) = (k % nx, k / nx);
-        if d < -tol && *mz > stock.floor_at(i, j) + tol {
+        let allowed = stock.allowed.as_ref().and_then(|a| a.get(k)).copied().unwrap_or(false);
+        if d < -tol && !allowed && *mz > stock.floor_at(i, j) + tol {
             let wall = [(i.wrapping_sub(1), j), (i + 1, j), (i, j.wrapping_sub(1)), (i, j + 1)]
                 .iter()
                 .filter_map(|(a, b)| model.get(*a, *b))
@@ -651,6 +681,47 @@ impl CutAllowance {
     pub fn slack(&self, tol: f64) -> f64 {
         tol + tol.max(2.0 * self.tolerance)
     }
+
+    /// The over-cut asked for: (radial, axial), each 0 or more.
+    fn over_cut(&self) -> (f64, f64) {
+        let over = |v: f64| if v.is_finite() { (-v).max(0.0) } else { 0.0 };
+        (over(self.radial), over(self.axial))
+    }
+
+    /// Whether the simulation's own `tol` covers all the operation may cut into the model.
+    fn is_plain(&self, tol: f64) -> bool {
+        self.over_cut() == (0.0, 0.0) && self.path_error() <= tol
+    }
+
+    /// How far the operation's path may be off the surface: twice its tolerance.
+    fn path_error(&self) -> f64 {
+        if self.tolerance.is_finite() { (2.0 * self.tolerance).max(0.0) } else { 0.0 }
+    }
+
+    /// The lowest the operation may cut the column at cell (`i`, `j`) of `model`, measured
+    /// straight down as the stock map does. The surface may be cut away sideways by the radial
+    /// over-cut, down by the axial one, and by the slack in any direction: on a slope that
+    /// reaches deeper than it is thick. So this is the lowest point of the surface around the
+    /// column, each lowered by what is left of the slack at its distance.
+    fn lowest(&self, model: &HeightMap, i: usize, j: usize, tol: f64) -> f64 {
+        const TURNS: usize = 16;
+        let (radial, axial) = self.over_cut();
+        let err = self.slack(tol);
+        let p = model.point(i, j);
+        let Some(here) = model.get(i, j) else { return f64::INFINITY };
+        let ring =
+            |r: f64| (0..TURNS).map(|k| model.sample(p + Vec2::from_angle(std::f64::consts::TAU * k as f64 / TURNS as f64) * r)).fold(here, f64::min);
+        let mut low = here - err;
+        // Input is hostile: an over-cut of a metre is looked at in this many rings.
+        let rings = (radial / model.cell).ceil().clamp(0.0, 64.0) as usize;
+        for k in 1..=rings {
+            low = low.min(ring(radial * k as f64 / rings as f64) - err);
+        }
+        for part in [0.3, 0.5, 0.7, 0.85, 0.95, 1.0_f64] {
+            low = low.min(ring(radial + err * part) - err * (1.0 - part * part).max(0.0).sqrt());
+        }
+        low - axial
+    }
 }
 
 /// [`simulate_operation`] for a toolpath with no operation behind it: a move more than twice
@@ -738,6 +809,9 @@ pub fn simulate_operation(
             if let Some(mesh) = mesh {
                 (rep.gouge_moves, rep.gouge_move_worst) = move_gouges(mesh, tool, tp, start, tol, allow);
             }
+            if let Some(model) = model {
+                stock.allow(&start_z, model, tol, allow);
+            }
             return finish_report(stock, model, before, &start_z, tol, rep);
         }
     }
@@ -776,6 +850,9 @@ pub fn simulate_operation(
     (rep.shank_collisions, rep.holder_collisions) = body_collisions(mesh, tool, tp, start, tol);
     if let Some(mesh) = mesh {
         (rep.gouge_moves, rep.gouge_move_worst) = move_gouges(mesh, tool, tp, start, tol, allow);
+    }
+    if let Some(model) = model {
+        stock.allow(&start_z, model, tol, allow);
     }
     finish_report(stock, model, before, &start_z, tol, rep)
 }
@@ -895,9 +972,9 @@ pub fn move_gouges(mesh: &DropMesh, tool: &Tool, tp: &Toolpath, start: Option<Ve
     }
     let z = Vec3::new(0.0, 0.0, 1.0);
     let slack = allow.slack(tol);
-    let over = |v: f64| if v.is_finite() { (-v).max(0.0) } else { 0.0 };
-    let probe = shrunk(tool, slack + over(allow.radial));
-    let lift = slack + over(allow.axial);
+    let (radial, axial) = allow.over_cut();
+    let probe = shrunk(tool, slack + radial);
+    let lift = slack + axial;
     // A chord of `√(8 r tol)` is `tol` deep.
     let step = (8.0 * probe.radius().max(tool.radius() * 0.5) * tol).sqrt().max(1e-3);
     let mut spans: Vec<(usize, Vec3, Vec3)> = Vec::with_capacity(tp.moves.len());
@@ -1296,7 +1373,13 @@ pub struct Simulator {
     ends: Vec<Vec<f64>>,
     /// The time each operation starts.
     starts: Vec<f64>,
+    /// The model's Z-map on the stock's grid, and what each operation may cut into it
+    /// ([`Simulator::check_against`]).
+    model: Option<(HeightMap, Vec<CutAllowance>)>,
 }
+
+/// The tolerance the stepping simulator looks for gouges with.
+const SHOW_TOL: f64 = 0.05;
 
 impl Simulator {
     pub fn new(shape: StockShape, operations: Vec<SimOperation>, cell: f64, rapid_feed: f64) -> Result<Simulator> {
@@ -1344,7 +1427,29 @@ impl Simulator {
             total_time_s,
             ends,
             starts,
+            model: None,
         })
+    }
+
+    /// Looks for gouges against `model` (its Z-map on the stock's grid) as the simulation goes,
+    /// with what each operation, in order, may cut into it. Call it before the first [`Simulator::seek`].
+    pub fn check_against(&mut self, model: HeightMap, allow: Vec<CutAllowance>) {
+        self.model = Some((model, allow));
+    }
+
+    /// The gouges so far, to draw over the stock ([`gouge_mesh`]); empty without a model.
+    pub fn gouge_mesh(&self) -> Mesh {
+        self.model.as_ref().map(|(m, _)| gouge_mesh(&self.stock, m, SHOW_TOL)).unwrap_or_default()
+    }
+
+    /// Cuts the moves `segs` of operation `oi` out of the stock.
+    fn sweep(&mut self, oi: usize, segs: &[(Vec3, Vec3)]) {
+        let Some(op) = self.operations.get(oi).filter(|_| !segs.is_empty()) else { return };
+        let before = self.model.is_some().then(|| self.stock.map.z.clone());
+        self.stock.cut_many(&op.tool, segs);
+        if let (Some((model, allow)), Some(before)) = (&self.model, before) {
+            self.stock.allow(&before, model, SHOW_TOL, &allow.get(oi).copied().unwrap_or_default());
+        }
     }
 
     /// The time at a cursor, by the program's clock.
@@ -1413,9 +1518,7 @@ impl Simulator {
             }
             let oi = self.cursor.operation;
             if oi != pending_op {
-                if let Some(t) = self.operations.get(pending_op).map(|o| o.tool.clone()) {
-                    self.stock.cut_many(&t, &pending);
-                }
+                self.sweep(pending_op, &pending);
                 pending.clear();
                 pending_op = oi;
             }
@@ -1461,9 +1564,7 @@ impl Simulator {
                 }
             }
         }
-        if let Some(t) = self.operations.get(pending_op).map(|o| o.tool.clone()) {
-            self.stock.cut_many(&t, &pending);
-        }
+        self.sweep(pending_op, &pending);
         self.time_s = self.time_at(self.cursor);
         Ok(())
     }

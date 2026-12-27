@@ -140,11 +140,11 @@ feeds, tool changer, collets, rotary capacity, laser module) and the bodies and 
 (3-axis moves cut; tilted moves are only checked for collisions) and reports removed volume,
 material left above the model, gouges, and rapids through stock.
 
-**Gouges** are checked in two ways. `gouge_cells` counts the stock's columns cut below the model;
-a column beside a steep wall is left out, as its height is ambiguous. So the feed moves of an end
-mill are also checked exactly: the tool is dropped on the model along each 3-axis move, and
-`gouge_moves` counts those that take it into the model, from above or into a wall from the side,
-by more than the operation was asked for:
+**Gouges** are checked in two ways, both by what each operation was asked for. `gouge_cells`
+counts the stock's columns cut below the model; a column beside a steep wall is left out, as its
+height is ambiguous. So the feed moves of an end mill are also checked exactly: the tool is
+dropped on the model along each 3-axis move, and `gouge_moves` counts those that take it into the
+model, from above or into a wall from the side. What an operation may cut into the model:
 
 - The simulation's `tolerance` (0.05 mm by default) is allowed for the model's facets, and for the
   toolpath the larger of that and twice the operation's own `tolerance` (it is spent once in
@@ -152,6 +152,12 @@ by more than the operation was asked for:
   default 0.01 mm, and 0.45 mm for one at 0.2 mm.
 - A negative `stock_to_leave_radial` or `stock_to_leave_axial` is an over-cut asked for, and is
   allowed on top, each in its own direction.
+
+A column of the stock is judged by the operation that cut it, so a coarse finish does not excuse
+what a finer operation cut too deep before or after it. Where an operation asked for no more than
+the simulation's `tolerance`, a column deeper than that `tolerance` is a gouge. `gouge_max_mm` is
+measured straight down, so on a slope it is more than the cut's thickness. Stock carried over from
+an earlier setup is judged by the simulation's `tolerance`.
 
 `gouge_move` names the deepest such move, and `gouge_move_max_mm` how far it cuts into the model:
 the depth below a floor, or the depth into a wall from the side however tall the wall is. (Where

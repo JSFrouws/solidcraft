@@ -524,7 +524,7 @@ pub fn verify(
         b2.add(Vec2::new(b.max.x, b.max.y));
         let grid = HeightMap::new(b2.inflated(cell), cell, b.max.z)?;
         let body = model_map(&mesh, &grid, b.min.z - 1.0 - 4.0 * cell);
-        let mut map = StockMap { map: grid, bottom: b.min.z, floor: None };
+        let mut map = StockMap { map: grid, bottom: b.min.z, floor: None, allowed: None };
         let mut by = vec![0u16; map.map.z.len()];
         for &k in list {
             let Some(op) = ops.get(k) else { continue };

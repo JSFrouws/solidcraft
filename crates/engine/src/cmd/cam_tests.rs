@@ -919,9 +919,14 @@ fn a_cut_within_the_operations_tolerance_or_over_cut_is_no_gouge() {
     let sim = run(&mut s, "cam.simulate", json!({"setup": setup}));
     for op in [coarse, over] {
         let r = sim["operations"].as_array().unwrap().iter().find(|o| o["id"] == op).unwrap();
-        assert_eq!(r["report"]["gouge_moves"], 0, "operation {op}: {}", r["notice"]);
+        assert_eq!((&r["report"]["gouge_moves"], &r["report"]["gouge_cells"]), (&json!(0), &json!(0)), "operation {op}: {}", r["notice"]);
     }
-    assert_eq!(sim["total"]["gouge_moves"], 0, "{}", sim["notice"]);
+    assert_eq!((&sim["total"]["gouge_moves"], &sim["total"]["gouge_cells"]), (&json!(0), &json!(0)), "{}", sim["notice"]);
+    let codes: Vec<&str> = sim["notice"]["issues"].as_array().unwrap().iter().filter_map(|i| i["code"].as_str()).collect();
+    assert!(!codes.iter().any(|c| c.starts_with("gouge")), "{codes:?}");
+    // The simulation on screen draws none either.
+    let show = run(&mut s, "cam.simulate.show", json!({"setup": setup, "progress": 1.0}));
+    assert_eq!(show["notice"]["values"]["gouge_cells"], 0, "{show}");
 }
 
 #[test]

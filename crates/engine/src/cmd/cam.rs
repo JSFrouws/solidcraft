@@ -121,8 +121,6 @@ pub struct SimulatorState {
     /// Operation ids and their toolpath pointers, to notice regenerated toolpaths.
     pub stamp: Vec<(u64, usize)>,
     pub sim: Box<cam::simulate::Simulator>,
-    /// The model's Z-map on the simulator's grid, for showing gouges (`None`: no bodies).
-    pub model_map: Option<cam::heightmap::HeightMap>,
     /// The depth check, as `cam.simulate` reports it ([`program_over_depth`]): the over-deep
     /// moves and the deepest of them.
     pub over_depth: Vec<cam::simulate::OverDepth>,
@@ -2959,8 +2957,14 @@ fn simulate_show(s: &mut Session, p: &Value) -> Result<Value> {
         let (_, report_stock, _) = start_stock(s, &st, None, 0.05).map_err(|e| bad(cmd, e.to_string()))?;
         let (over_depth, steps) = program_over_depth(&st, &ops, &report_stock);
         let over_depth_worst = cam::simulate::OverDepthWorst::of(&over_depth, &ops, &steps);
-        let sim = cam::simulate::Simulator::with_stock(shape, stock, ops, st.machine.rapid_feed).map_err(|e| engine_err(cmd, e))?;
-        s.cam.simulator = Some(SimulatorState { setup: id, stamp, sim: Box::new(sim), model_map, over_depth, over_depth_worst });
+        // What each operation was asked to take from the model is no gouge, as in `cam.simulate`.
+        let allow = |id: u64| st.operations.iter().find(|o| o.id == id).map(cam::simulate::CutAllowance::of).unwrap_or_default();
+        let allowed = ops.iter().map(|o| allow(o.id)).collect();
+        let mut sim = cam::simulate::Simulator::with_stock(shape, stock, ops, st.machine.rapid_feed).map_err(|e| engine_err(cmd, e))?;
+        if let Some(m) = model_map {
+            sim.check_against(m, allowed);
+        }
+        s.cam.simulator = Some(SimulatorState { setup: id, stamp, sim: Box::new(sim), over_depth, over_depth_worst });
     }
     let Some(state) = s.cam.simulator.as_mut() else { return Err(EngineError::Other("simulator missing".into())) };
     let sim = &mut state.sim;
@@ -3019,10 +3023,7 @@ fn simulate_show(s: &mut Session, p: &Value) -> Result<Value> {
     let to_design = |p: Vec3| wcs.to_world(p);
     let stock_mesh = transform_mesh_full(&sim.stock_mesh(1), &to_design, &|d| wcs.dir_to_world(d));
     // Gouges so far: the stock against the model's own Z-map on the same grid.
-    let gouge_map = match &state.model_map {
-        Some(mm) => cam::simulate::gouge_mesh(&sim.stock, mm, 0.05),
-        None => Mesh::default(),
-    };
+    let gouge_map = sim.gouge_mesh();
     let gouge_cells = gouge_map.triangles.iter().zip(&gouge_map.tri_face).filter(|(_, f)| **f == 0).count() / 2;
     let gouge_mesh = transform_mesh_full(&gouge_map, &to_design, &|d| wcs.dir_to_world(d));
     let tool_mesh = transform_mesh_full(&sim.tool_mesh(), &to_design, &|d| wcs.dir_to_world(d));

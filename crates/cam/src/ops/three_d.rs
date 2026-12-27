@@ -402,6 +402,33 @@ impl Surface {
     }
 }
 
+/// A point of the contour of `flat` (blocked cells: `NEG_INFINITY`) moved to where the tool is
+/// clear of the part, when it is not. Beside a blocked cell the contour runs halfway between the
+/// cells, wherever the wall is: round a wall's corner that is up to half a cell into it. The
+/// point lies between two cells of the grid, so it moves towards the open one of them, by
+/// bisection, and the contour cannot cross itself.
+fn pulled_clear(flat: &HeightMap, p: Vec2, clear: &dyn Fn(Vec2) -> bool) -> Vec2 {
+    if clear(p) {
+        return p;
+    }
+    let (fx, fy) = ((p.x - flat.origin.x) / flat.cell, (p.y - flat.origin.y) / flat.cell);
+    let open = [(fx.floor(), fy.floor()), (fx.ceil(), fy.ceil()), (fx.floor(), fy.ceil()), (fx.ceil(), fy.floor())]
+        .into_iter()
+        .filter(|(i, j)| *i >= 0.0 && *j >= 0.0)
+        .map(|(i, j)| (i as usize, j as usize))
+        .filter(|(i, j)| flat.get(*i, *j).is_some_and(f64::is_finite))
+        .map(|(i, j)| flat.point(i, j))
+        .filter(|q| clear(*q))
+        .min_by(|a, b| a.dist(p).total_cmp(&b.dist(p)));
+    let Some(mut ok) = open else { return p };
+    let mut bad = p;
+    for _ in 0..12 {
+        let mid = (ok + bad) * 0.5;
+        if clear(mid) { ok = mid } else { bad = mid }
+    }
+    ok
+}
+
 /// The cells of `band` that lie in a part of it at least five cells wide: an opening of the
 /// mask by a disc two cells in radius.
 fn wide_cells(band: &[bool], nx: usize, ny: usize) -> Vec<bool> {
@@ -618,7 +645,7 @@ fn pocket3d(
         // that an earlier level or area left standing: check them against the stock as the
         // moves before them leave it.
         let mut stock = match ctx.rest {
-            Some(rest) => crate::simulate::StockMap { map: rest.clone(), bottom: ctx.stock_z().0, floor: ctx.rest_floor.cloned() },
+            Some(rest) => crate::simulate::StockMap { map: rest.clone(), bottom: ctx.stock_z().0, floor: ctx.rest_floor.cloned(), allowed: None },
             // A quarter of the radius: the check sees material 1.5 cells or more inside the
             // tool's edge, and a bite narrower than that is no deeper cut worth a detour.
             None => stock_in_frame(ctx, (tool.radius() / 4.0).max(ctx.tolerance))?,
@@ -1940,7 +1967,8 @@ fn horizontal(op: &Operation, ctx: &Context, stepover: f64, direction: Direction
                 })
                 .collect(),
         };
-        let region = flat.contours(-tol);
+        let clear = |p: Vec2| ctx.drop(&vtool, p, surf.floor).is_none_or(|c| c.z <= *z + above);
+        let region: Vec<Poly> = flat.contours(-tol).iter().map(|l| l.iter().map(|p| pulled_clear(&flat, *p, &clear)).collect()).collect();
         if region.is_empty() {
             continue;
         }
