@@ -173,16 +173,19 @@ fn check(s: &Session, cmd: &str, chain: &[Setup], tol: f64, cell: Option<f64>, m
         })
         .collect();
     let report = cam::verify::verify(&ops, &stock, &first.wcs, &bodies, tol, cell, min_area).map_err(|e| engine_err(cmd, e))?;
+    // What generating found about how the tools go in: the part may come out right, the tool not.
+    let entries: Vec<(&str, &Issue)> =
+        held.iter().flat_map(|(_, op, g, _)| g.notice.issues.iter().filter(|i| bad_entry(i)).map(|i| (op.name.as_str(), i))).collect();
     let result = if !missing.is_empty() || !stale.is_empty() {
         VerifyResult::OutOfDate
-    } else if report.is_wrong() {
+    } else if report.is_wrong() || !entries.is_empty() {
         VerifyResult::Fail
     } else if !report.not_followed.is_empty() {
         VerifyResult::NotChecked
     } else {
         VerifyResult::Pass
     };
-    let notice = notice(s, &report, result, chain, last, &missing, &stale, &held, tol);
+    let notice = notice(s, &report, result, chain, last, &missing, &stale, &held, &entries, tol);
     let v3 = |p: Vec3| [r3(p.x), r3(p.y), r3(p.z)];
     let reply = CamVerify {
         result,
@@ -260,6 +263,7 @@ fn notice(
     missing: &[u64],
     stale: &[u64],
     held: &[(&Setup, &cam::Operation, Arc<Generated>, &cam::Tool)],
+    entries: &[(&str, &Issue)],
     tol: f64,
 ) -> Notice {
     let wrong = rep.regions.iter().filter(|r| r.finding.is_wrong()).count();
@@ -272,6 +276,9 @@ fn notice(
             }
             if rep.gouge_moves > 0 {
                 why.push(format!("{} move(s) cut into the body", rep.gouge_moves));
+            }
+            if !entries.is_empty() {
+                why.push(format!("{} operation(s) drill with a tool that does not cut at its centre", entries.len()));
             }
             format!("fail: {}", why.join(", "))
         }
@@ -291,6 +298,9 @@ fn notice(
             Issue::error("stale", format!("{} operation(s) changed since they were generated; the check shows their old cuts", stale.len()))
                 .suggest(regenerate),
         );
+    }
+    for (name, i) in entries {
+        n.issue(Issue { message: format!("{name}: {}", i.message), ..(*i).clone() });
     }
     // One issue for each finding, with its worst place.
     let mut by: BTreeMap<Finding, (usize, f64, &cam::verify::Region)> = BTreeMap::new();
@@ -358,6 +368,11 @@ fn notice(
     }
     n.issue(Issue::info("wall_resolution", format!("material thinner than about {:.2} mm left on vertical walls is not seen", rep.cell_mm)));
     n
+}
+
+/// Whether an operation's issue is a tool going straight down into material it cannot cut that way.
+fn bad_entry(i: &Issue) -> bool {
+    i.severity == cam::Severity::Error && [cam::ops::NOT_CENTER_CUTTING, cam::ops::PLUNGE_INTO_SOLID].contains(&i.code.as_str())
 }
 
 /// Whether a collision of the tool's holder can't be checked: its size was never given.

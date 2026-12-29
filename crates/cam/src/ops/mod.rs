@@ -690,6 +690,26 @@ impl OpKind {
         matches!(self, OpKind::Thread { .. } | OpKind::Trace { .. } | OpKind::Engrave { .. })
     }
 
+    /// Whether the operation enters by the ramp its linking sets (finishing passes and holes go
+    /// their own way down).
+    pub fn ramps_in(&self) -> bool {
+        matches!(
+            self,
+            OpKind::Face { .. }
+                | OpKind::Pocket2d { .. }
+                | OpKind::Adaptive2d { .. }
+                | OpKind::Contour2d { .. }
+                | OpKind::Chamfer2d { .. }
+                | OpKind::Slot { .. }
+                | OpKind::Trace { .. }
+                | OpKind::Engrave { .. }
+                | OpKind::Circular { .. }
+                | OpKind::Pocket3d { .. }
+                | OpKind::Adaptive3d { .. }
+                | OpKind::Horizontal { .. }
+        )
+    }
+
     /// Whether the operation reads the model's surface (needs meshes).
     pub fn needs_model(&self) -> bool {
         !matches!(
@@ -1009,6 +1029,64 @@ pub fn orient_for(p: &[Vec2], direction: Direction, pocket: bool) -> Poly {
         Direction::Conventional => !pocket,
     };
     if polyline::is_ccw(p) == want_ccw { p.to_vec() } else { p.iter().rev().copied().collect() }
+}
+
+/// Notice code: the operation drills with a tool that does not cut at its centre.
+pub const NOT_CENTER_CUTTING: &str = "not_center_cutting";
+/// Notice code: an entry goes straight down into solid material. An error for a tool that does not
+/// cut at its centre, else a warning that the ramp asked for was not used.
+pub const PLUNGE_INTO_SOLID: &str = "plunge_into_solid";
+
+/// Checks an operation's entries against the stock it starts on (`None`: not known, or not in the
+/// operation's frame), as the operations before it leave it: a tool that does not cut at its
+/// centre must not go straight down into it, and one that does should have ramped if a ramp is
+/// set.
+pub fn check_entries(op: &Operation, tool: &Tool, tp: &Toolpath, stock: Option<&crate::simulate::StockMap>) -> Option<Issue> {
+    // Drilling is meant to go straight down; whether the tool may is settled before.
+    if tool.is_laser() || op.kind.axes() != 3 || matches!(op.kind, OpKind::Drill { .. }) {
+        return None;
+    }
+    let may = tool.cuts_at_centre();
+    let angle = match op.linking.ramp {
+        crate::linking::Ramp::Plunge => None,
+        crate::linking::Ramp::Helix { angle_deg, .. } | crate::linking::Ramp::Zigzag { angle_deg } | crate::linking::Ramp::Profile { angle_deg } => {
+            op.kind.ramps_in().then_some(angle_deg)
+        }
+    };
+    if may && angle.is_none() {
+        return None;
+    }
+    let Some(stock) = stock else {
+        let plunges = tp.moves.iter().any(|m| m.kind == crate::toolpath::MoveKind::Plunge);
+        return (!may && plunges).then(|| {
+            Issue::warning(
+                "entries_unchecked",
+                format!(
+                    "`{}` does not cut at its centre, and whether its plunges meet solid material was not checked: the stock here is not known",
+                    tool.name
+                ),
+            )
+        });
+    };
+    let found = crate::linking::solid_entries(tp, tool, stock);
+    let worst = found.iter().max_by(|a, b| a.depth.total_cmp(&b.depth))?;
+    let at =
+        format!("{} place(s), {:.2} mm deep at ({:.1}, {:.1}, {:.1}) at the worst", found.len(), worst.depth, worst.at.x, worst.at.y, worst.at.z);
+    let issue = if may {
+        let angle = angle.unwrap_or_default();
+        Issue::warning(
+            PLUNGE_INTO_SOLID,
+            format!(
+                "`{}` goes straight down into solid material, though a ramp of at most {angle}° is set, where no helix or ramp fits: {at}",
+                tool.name
+            ),
+        )
+        .limit(angle)
+    } else {
+        Issue::error(PLUNGE_INTO_SOLID, format!("`{}` does not cut at its centre, but goes straight down into solid material: {at}", tool.name))
+            .suggest(serde_json::json!("ramp in, start from a drilled hole, or use a tool that cuts at its centre (center_cutting: true)"))
+    };
+    Some(issue.parameter("tool", tool.id))
 }
 
 /// Runs the operation's generator.

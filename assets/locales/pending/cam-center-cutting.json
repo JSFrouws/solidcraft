@@ -1,0 +1,34 @@
+{
+  "en": {
+    "cam.tool.center_cutting": "Cuts at its centre (may drill)",
+    "cam.tool.center_cutting_hint": "Whether the tool may go straight down into solid material. Without it, plunging or drilling with this tool is an error; with it, helixes and ramps are still used wherever they fit."
+  },
+  "ar": {
+    "cam.tool.center_cutting": "يقطع في مركزه (يمكنه الثقب)",
+    "cam.tool.center_cutting_hint": "ما إذا كان يجوز للأداة النزول عموديًا في مادة صلبة. بدونه يُعد الغطس أو الثقب بهذه الأداة خطأً؛ ومعه تظل المداخل الحلزونية والمائلة مستخدمة حيثما أمكن."
+  },
+  "de": {
+    "cam.tool.center_cutting": "Schneidet in der Mitte (darf bohren)",
+    "cam.tool.center_cutting_hint": "Ob das Werkzeug senkrecht in volles Material eintauchen darf. Ohne Haken ist Eintauchen oder Bohren mit diesem Werkzeug ein Fehler; mit Haken werden Helix und Rampe weiterhin überall benutzt, wo sie passen."
+  },
+  "he": {
+    "cam.tool.center_cutting": "חותך במרכזו (רשאי לקדוח)",
+    "cam.tool.center_cutting_hint": "האם הכלי רשאי לרדת ישר לתוך חומר מלא. בלי זה, צלילה או קידוח בכלי הזה הם שגיאה; עם זה, כניסות סליל ורמפה עדיין משמשות בכל מקום שבו יש להן מקום."
+  },
+  "ja": {
+    "cam.tool.center_cutting": "中心刃あり（穴あけ可）",
+    "cam.tool.center_cutting_hint": "工具が材料に真下へ切り込めるかどうか。オフの場合、この工具での突き込みや穴あけはエラーになります。オンの場合も、収まる場所ではヘリカルやランプで進入します。"
+  },
+  "ko": {
+    "cam.tool.center_cutting": "중심날 있음(드릴링 가능)",
+    "cam.tool.center_cutting_hint": "공구가 소재 속으로 곧장 내려갈 수 있는지 여부입니다. 끄면 이 공구로 플런지하거나 드릴링할 때 오류가 됩니다. 켜도 공간이 있는 곳에서는 헬릭스와 램프로 진입합니다."
+  },
+  "vi": {
+    "cam.tool.center_cutting": "Cắt được ở tâm (được phép khoan)",
+    "cam.tool.center_cutting_hint": "Dao có được đi thẳng xuống vật liệu đặc hay không. Nếu không, cắm dao hoặc khoan bằng dao này là lỗi; nếu có, đường vào xoắn ốc và dốc vẫn được dùng ở mọi chỗ đủ chỗ."
+  },
+  "zh": {
+    "cam.tool.center_cutting": "中心可切削（可钻孔）",
+    "cam.tool.center_cutting_hint": "刀具是否可以垂直向下切入实体材料。关闭时，用此刀具下插或钻孔会报错；开启时，只要空间足够，仍使用螺旋和斜坡进刀。"
+  }
+}

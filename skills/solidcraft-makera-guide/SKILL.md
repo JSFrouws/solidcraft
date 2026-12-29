@@ -116,6 +116,7 @@ Turn each issue into one plain sentence and fix it, or ask when it is their choi
 | `manual_tool_change` | "The machine will stop and ask for this tool by hand." | On the Carvera, keep tools 1–6 in the rack |
 | `tool_too_short` | "The cut is deeper than the flutes are long, so the shank could rub." | A longer tool, or less depth |
 | `tool_too_large` | "That tool does not fit this feature." | The `suggestion` gives the largest that fits |
+| `plunge_into_solid`, `not_center_cutting` | "This cutter would be pushed straight down into the material, and it has no teeth in the middle." | More room to ramp, a drill first; `center_cutting: true` only if the tool's maker says so |
 | `no_toolpath` | "This operation found nothing to cut." | Check its geometry, heights and tool |
 | `stale` | "Something above it changed; it needs regenerating." | `cam.generate {}` |
 | `gouge`, `gouge_move` (from simulate) | "The tool cuts into the finished part here." | Never post; fix it first |

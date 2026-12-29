@@ -732,6 +732,18 @@ fn drill(
         return Err(CamError::Geometry("drilling needs hole positions (cylindrical faces or points)".into()));
     }
     let mut notice = Notice::default();
+    // A tap goes into a hole that is there; every other cycle makes one with the tool's middle.
+    if cycle != DrillCycleKind::Tap && !tool.cuts_at_centre() {
+        notice.issue(
+            Issue::error(
+                super::NOT_CENTER_CUTTING,
+                format!("`{}` does not cut at its centre, so it cannot drill: use a drill, or bore the hole", tool.name),
+            )
+            .parameter("tool", tool.id)
+            .suggest(serde_json::json!("use a drill, bore the hole, or say so if this tool does cut at its centre (center_cutting: true)")),
+        );
+        return Ok((Toolpath::new(), notice));
+    }
     let d = ctx.geometry.hole_diameter;
     if d > 0.0 && (d - tool.diameter).abs() > 0.05 {
         notice.issue(

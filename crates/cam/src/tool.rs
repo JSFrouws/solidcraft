@@ -43,6 +43,14 @@ pub enum ToolKind {
     },
 }
 
+impl ToolKind {
+    /// Whether tools of this kind can be counted on to cut at their centre: drills, pointed tools
+    /// and ball ends do; flat and bull-nose end mills come with and without teeth there.
+    pub fn cuts_at_centre(&self) -> bool {
+        !matches!(self, ToolKind::FlatEnd | ToolKind::BullNose { .. })
+    }
+}
+
 /// Feeds and speeds for one tool. Feeds are mm/min; spindle speed is rev/min.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -112,6 +120,10 @@ pub struct Tool {
     pub holder_diameter: f64,
     #[serde(default)]
     pub flutes: u32,
+    /// Whether the teeth reach the centre, so the tool may go straight down into solid material.
+    /// Not said: what its kind can be counted on for ([`Tool::cuts_at_centre`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub center_cutting: Option<bool>,
     #[serde(default)]
     pub feeds: Feeds,
 }
@@ -132,12 +144,26 @@ impl Tool {
             overall_length: diameter * 6.0,
             holder_diameter: 0.0,
             flutes: 2,
+            center_cutting: None,
             feeds: Feeds::default(),
         }
     }
 
     pub fn radius(&self) -> f64 {
         self.diameter * 0.5
+    }
+
+    /// Whether the tool may drill: go straight down into solid material. As `center_cutting` says,
+    /// else by the kind ([`ToolKind::cuts_at_centre`]).
+    pub fn cuts_at_centre(&self) -> bool {
+        self.center_cutting.unwrap_or(self.kind.cuts_at_centre())
+    }
+
+    /// The least a ramp or helix must travel across for the tool to clear what lies under its
+    /// middle: half its diameter when that cannot cut, a quarter when it can (a narrower one is
+    /// no better than a plunge).
+    pub fn least_ramp_width(&self) -> f64 {
+        if self.cuts_at_centre() { self.radius() * 0.5 } else { self.radius() }
     }
 
     /// Corner radius of the profile: 0 for a flat tool, the radius for a ball.

@@ -67,6 +67,7 @@ top two and why; their fixtures and priorities decide a close call.
 ## Build
 - **Tools** first: `cam.tool.add {name, kind, diameter, flute_length, overall_length, feeds}`.
   Kinds: `flat`, `ball`, `bull` (+ `corner_radius`), `chamfer`, `drill`, `spot`, `tapered_ball`.
+  A flat or bull tool may not plunge or drill unless `center_cutting: true`: ask, never assume it.
 - **Setup**: `cam.setup.create {name, stock, machine?, wcs?}`. Relative stock is the default
   (1 mm around, flush at the bottom); set `z_pos` for a facing allowance.
 - **Both sides**: a second setup `cam.setup.create {name: Bottom, flip: x}` turns the part over

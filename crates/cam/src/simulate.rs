@@ -322,6 +322,12 @@ impl StockMap {
     }
 }
 
+/// The lowest the bottom of `tool` comes over `p` as its tip goes from `a` to `b`; `None` where it
+/// never covers `p`.
+pub(crate) fn bottom_over(tool: &Tool, p: Vec2, a: Vec3, b: Vec3) -> Option<f64> {
+    lowest_bottom(tool, p, a, b, Vec2::new(a.x, a.y), Vec2::new(b.x, b.y), tool.radius())
+}
+
 /// The lowest height of the tool's bottom over the cell at `p` as the tip travels from `a` to
 /// `b`; `None` when the tool never covers `p`. Over the stretch of the move where the cell is
 /// under the tool, that height is the tip's height plus the tool's profile at the cell's

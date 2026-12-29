@@ -234,6 +234,20 @@ fn tools_open_in_the_same_editor_and_apply_through_tool_set() {
 }
 
 #[test]
+fn a_tool_is_said_to_cut_at_its_centre_with_a_click() {
+    let mut h = Harness::new();
+    let op = pocket(&mut h);
+    let id = h.app.session.doc.manufacture.operation(op).unwrap().1.tool;
+    crate::browser::cam::edit_tool(&mut h.app, id);
+    h.frames(20);
+    assert!(tool(&h, id).get("center_cutting").is_none(), "looking at a tool says nothing of it");
+    h.step(&json!({"widget": "Cuts at its centre (may drill)"})).unwrap();
+    h.frames(1);
+    h.step(&json!({"widget": "Apply"})).unwrap();
+    assert_eq!(tool(&h, id)["center_cutting"], true);
+}
+
+#[test]
 fn a_tool_kind_brings_its_own_sizes() {
     assert_eq!(tool_kind_default("drill", 3.0), json!({"tip_angle_deg": 118.0}));
     assert_eq!(tool_kind_default("bull_nose", 6.0)["corner_radius"], json!(0.6000000000000001));

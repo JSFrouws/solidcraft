@@ -38,6 +38,8 @@ in, the computed numbers out, and a **notice** on every result (`status`, `info`
   (absolute). A 2D pocket on picked faces ends at the face. Face ends at `model_top` unless the
   call gives a bottom; a Face that ends lower is warned about (`face_below_model_top`), since it
   cuts into the part across the whole stock.
+- **Tool**: `center_cutting` says whether the tool may go straight down into solid material
+  (see [How the tool goes in](#how-the-tool-goes-in)).
 - **Linking**: ramp (`plunge`, `helix`, `zigzag`, `profile` with angle and helix diameter),
   lead-in and lead-out arcs, stay-down distance, minimum retract.
 
@@ -238,6 +240,32 @@ are not taken for the same workpiece (`setups_left_out`).
 `cam.post` makes the same check, to 0.1 mm, before it writes anything. It refuses a part that
 fails or is out of date, saying why, unless it is given `allow_unverified: true` (in the app, the
 box **Post even if the check fails** in the Post form); the result is in its `verified`.
+
+## How the tool goes in
+
+An end mill without teeth at its centre cannot go straight down into solid material: its middle
+would stand on it. A tool's `center_cutting` says whether it can (the box **Cuts at its centre** in
+the tool form). Not said, drills, pointed tools and ball ends can and flat and bull-nose end mills
+cannot.
+
+With a `helix` ramp the tool turns down beside the point where the pass starts, on whichever side
+there is room, smaller if need be; where no helix fits it ramps down along the pass at the same
+angle. Only where there is no room for that either does it go straight down.
+
+`cam.generate` then checks every operation's way in against the stock as the operations before it
+leave it. Going straight down through air or into a slot already cut is fine. With solid material
+under the middle half of the tool's diameter, deeper than 5 % of the diameter, it reports:
+
+| | a ramp angle is set | ramp `plunge` |
+|---|---|---|
+| the tool cuts at its centre | warning `plunge_into_solid` | nothing |
+| it does not | error `plunge_into_solid` | error `plunge_into_solid` |
+
+A helix too narrow to clear what is under the tool's middle (a bore little wider than the tool)
+counts as going straight down. A `drill` operation, other than tapping, with a tool that does not cut at its
+centre makes no toolpath and gives the error `not_center_cutting`. `cam.verify` fails a part with
+either error, so `cam.post` refuses it. The entries of an operation tilted away from the setup's axis
+are not checked (`entries_unchecked`).
 
 ## The Manufacture workspace
 
@@ -462,6 +490,7 @@ lists them.
 
 `outline_grid` (warning: an outline could not be followed along its own edges and was read on a
 grid, whose cells the message gives; see [cam-boundaries.md](cam-boundaries.md)),
+`plunge_into_solid`, `not_center_cutting`, `entries_unchecked` (see [How the tool goes in](#how-the-tool-goes-in)),
 `no_toolpath`, `tool_too_large`, `tool_too_short`, `below_bottom`, `tilt_limit`,
 `shank_collision`, `holder_collision`, `fixture_collision`, `rapid_collision`, `gouge`, `gouge_move`,
 `untouched`, `cut_short`, `corner`, `overcut`, `outside_stock`, `not_followed`, `setups_left_out`,

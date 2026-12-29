@@ -2905,6 +2905,179 @@ fn helix_entries_stay_inside_their_region() {
     }
 }
 
+/// The drilling entries of `tp` into a full block down to `bottom`, and their notice.
+fn entries_into(o: &Operation, ctx: &Context, tp: &Toolpath) -> (usize, Option<crate::notice::Issue>) {
+    let stock = StockMap::new(&ctx.stock, 0.25).unwrap();
+    (crate::linking::solid_entries(tp, ctx.tool, &stock).len(), crate::ops::check_entries(o, ctx.tool, tp, Some(&stock)))
+}
+
+fn block(x: f64, y: f64, z: f64) -> StockShape {
+    StockShape::Box { min: Vec3::new(-10.0, -10.0, -z), max: Vec3::new(x, y, 0.0) }
+}
+
+#[test]
+fn end_mills_ramp_wherever_a_helix_or_a_pass_has_room() {
+    use crate::ops::Direction;
+    // Pockets for an 8 mm flat end mill that does not cut at its centre: a roomy one whose first
+    // ring starts at its left (no room on the -x side), narrow ones where no helix fits, and a
+    // slanted one. None may be entered straight down, whatever the direction or the ramp.
+    let tool = flat(8.0);
+    let slanted = |w: f64, a: f64| -> Vec<Vec2> {
+        rect(Vec2::new(-20.0, -w / 2.0), Vec2::new(20.0, w / 2.0))
+            .iter()
+            .map(|p| Vec2::from_angle(p.angle() + a) * p.len() + Vec2::new(40.0, 40.0))
+            .collect()
+    };
+    let shapes = [
+        rect(Vec2::new(0.0, 0.0), Vec2::new(40.0, 30.0)),
+        rect(Vec2::new(0.0, 0.0), Vec2::new(40.0, 8.6)),
+        rect(Vec2::new(0.0, 0.0), Vec2::new(8.4, 40.0)),
+        rect(Vec2::new(0.0, 0.0), Vec2::new(40.0, 12.0)),
+        slanted(9.0, 0.7),
+        slanted(14.0, 2.1),
+    ];
+    let ramps = [crate::linking::Ramp::Helix { diameter: 6.0, angle_deg: 3.0 }, crate::linking::Ramp::Helix { diameter: 0.0, angle_deg: 2.0 }];
+    for (k, shape) in shapes.iter().enumerate() {
+        for direction in [Direction::Climb, Direction::Conventional] {
+            for inside_out in [true, false] {
+                for ramp in ramps {
+                    let mut ctx = ctx_2d(&tool, vec![shape.clone()], heights(0.0, -9.0));
+                    ctx.stock = block(90.0, 90.0, 12.0);
+                    let mut o = op(OpKind::Pocket2d { stepover: 3.0, stepdown: 3.0, direction, inside_out, finishing_stepover: 0.0 });
+                    o.linking.ramp = ramp;
+                    let (tp, _) = generate(&o, &ctx).unwrap();
+                    assert!(tp.moves.iter().any(|m| m.kind == MoveKind::Ramp && m.to.z < -8.9), "shape {k} is ramped into");
+                    let (n, issue) = entries_into(&o, &ctx, &tp);
+                    assert!(n == 0 && issue.is_none(), "shape {k} {direction:?} {inside_out} {ramp:?}: {issue:?}");
+                    // Every ramp keeps to its angle, and to where the tool may be.
+                    let angle = match ramp {
+                        crate::linking::Ramp::Helix { angle_deg, .. } => angle_deg,
+                        _ => 0.0,
+                    };
+                    let cl = offset_set(std::slice::from_ref(shape), -4.0, 0.01).unwrap();
+                    for w in tp.moves.windows(2).filter(|w| w[1].kind == MoveKind::Ramp && w[1].to.z < w[0].to.z - 1e-9) {
+                        let run = Vec2::new(w[1].to.x - w[0].to.x, w[1].to.y - w[0].to.y).len();
+                        let p = Vec2::new(w[1].to.x, w[1].to.y);
+                        if run > 1e-6 {
+                            let steep = ((w[0].to.z - w[1].to.z) / run).atan().to_degrees();
+                            assert!(steep <= angle * 1.05, "shape {k}: {steep} degrees");
+                        }
+                        assert!(polyline::set_contains(&cl, p) || polyline::distance_to_set(&cl, p) < 0.03, "shape {k}: {p:?} is outside");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_plunge_where_nothing_else_fits_is_an_error_or_a_warning_by_the_tool() {
+    use crate::linking::Ramp;
+    use crate::notice::Severity;
+    use crate::ops::{Direction, PLUNGE_INTO_SOLID};
+    // An 8.6 mm square pocket: the centre of an 8 mm tool has 0.6 mm to move in.
+    let run = |center_cutting: Option<bool>, ramp: Ramp| {
+        let tool = Tool { center_cutting, ..flat(8.0) };
+        let mut ctx = ctx_2d(&tool, vec![rect(Vec2::new(0.0, 0.0), Vec2::new(8.6, 8.6))], heights(0.0, -3.0));
+        ctx.stock = block(20.0, 20.0, 12.0);
+        let mut o = op(OpKind::Pocket2d { stepover: 0.0, stepdown: 3.0, direction: Direction::Climb, inside_out: true, finishing_stepover: 0.0 });
+        o.linking.ramp = ramp;
+        let (tp, _) = generate(&o, &ctx).unwrap();
+        entries_into(&o, &ctx, &tp).1.map(|i| (i.severity, i.code))
+    };
+    let helix = Ramp::Helix { diameter: 0.0, angle_deg: 3.0 };
+    let code = PLUNGE_INTO_SOLID.to_string();
+    // Not said, a flat end mill may not; nor when plunging was chosen, or by any other ramp.
+    for ramp in [helix, Ramp::Plunge, Ramp::Profile { angle_deg: 3.0 }, Ramp::Zigzag { angle_deg: 3.0 }] {
+        assert_eq!(run(None, ramp), Some((Severity::Error, code.clone())), "{ramp:?}");
+        assert_eq!(run(Some(false), ramp), Some((Severity::Error, code.clone())), "{ramp:?}");
+    }
+    // One that can: a warning when a ramp angle is set, nothing when plunging was chosen.
+    assert_eq!(run(Some(true), helix), Some((Severity::Warning, code)));
+    assert_eq!(run(Some(true), Ramp::Plunge), None);
+}
+
+#[test]
+fn only_material_under_the_middle_of_the_tool_makes_a_plunge_solid() {
+    use crate::toolpath::Move;
+    // An 8 mm tool cuts a slot along x at z = -3, then goes down beside it: on the slot's own
+    // line, 1 mm and 3 mm off it, below its floor, and off the block altogether.
+    let tool = flat(8.0);
+    let stock = StockMap::new(&block(40.0, 40.0, 12.0), 0.5).unwrap();
+    let down = |p: Vec3, tool: &Tool, stock: &StockMap| {
+        let mut tp = Toolpath::new();
+        tp.rapid(Vec3::new(-20.0, 10.0, 5.0)).unwrap();
+        tp.push(Move::new(MoveKind::Plunge, Vec3::new(-20.0, 10.0, -3.0), 300.0)).unwrap();
+        tp.cut(Vec3::new(30.0, 10.0, -3.0), 600.0).unwrap();
+        tp.rapid(Vec3::new(30.0, 10.0, 5.0)).unwrap();
+        tp.rapid(Vec3::new(p.x, p.y, 5.0)).unwrap();
+        tp.push(Move::new(MoveKind::Plunge, p, 300.0)).unwrap();
+        crate::linking::solid_entries(&tp, tool, stock).first().map(|e| e.depth)
+    };
+    assert_eq!(down(Vec3::new(10.0, 10.0, -3.0), &tool, &stock), None, "into the slot");
+    assert_eq!(down(Vec3::new(10.0, 11.0, -3.0), &tool, &stock), None, "a sliver at the tool's edge");
+    assert!(down(Vec3::new(10.0, 13.0, -3.0), &tool, &stock).is_some_and(|d| close(d, 3.0, 1e-6)), "half beside the slot");
+    assert!(down(Vec3::new(10.0, 10.0, -7.0), &tool, &stock).is_some_and(|d| close(d, 4.0, 1e-6)), "through the slot's floor");
+    assert_eq!(down(Vec3::new(-18.0, 30.0, -9.0), &tool, &stock), None, "beside the block");
+    assert_eq!(down(Vec3::new(10.0, 10.0, -3.2), &tool, &stock), None, "a finish pass's worth");
+    // A tool finer than the stock map's cells finds its own slot all the same.
+    let fine = flat(0.4);
+    assert_eq!(down(Vec3::new(10.26, 10.0, -3.0), &fine, &stock), None);
+    assert!(down(Vec3::new(10.26, 10.6, -3.0), &fine, &stock).is_some());
+}
+
+#[test]
+fn a_tool_that_does_not_cut_at_its_centre_neither_drills_nor_bores_a_core() {
+    use crate::notice::Severity;
+    use crate::ops::{Direction, NOT_CENTER_CUTTING, PLUNGE_INTO_SOLID};
+    use crate::toolpath::DrillCycleKind;
+    let run = |tool: Tool, kind: OpKind, d: f64| {
+        let mut ctx = ctx_2d(&tool, Vec::new(), heights(0.0, -6.0));
+        ctx.stock = block(30.0, 30.0, 12.0);
+        ctx.geometry.holes = vec![Vec3::new(10.0, 10.0, 0.0)];
+        ctx.geometry.hole_diameter = d;
+        let o = op(kind);
+        let (tp, notice) = generate(&o, &ctx).unwrap();
+        let codes: Vec<String> = notice
+            .issues
+            .iter()
+            .chain(entries_into(&o, &ctx, &tp).1.iter())
+            .filter(|i| i.severity == Severity::Error)
+            .map(|i| i.code.clone())
+            .collect();
+        (tp.is_empty(), codes)
+    };
+    let drill = |cycle| OpKind::Drill { cycle, peck: 2.0, dwell_s: 0.0, pitch: 1.0, break_through: 0.0, optimize_order: true };
+    let may = Tool { center_cutting: Some(true), ..flat(8.0) };
+    let twist = Tool::new(5, "drill", ToolKind::Drill { tip_angle_deg: 118.0 }, 8.0);
+    for cycle in [DrillCycleKind::Simple, DrillCycleKind::Peck, DrillCycleKind::ChipBreak] {
+        assert_eq!(run(flat(8.0), drill(cycle), 8.0), (true, vec![NOT_CENTER_CUTTING.to_string()]), "{cycle:?}");
+        assert_eq!(run(may.clone(), drill(cycle), 8.0), (false, vec![]), "{cycle:?}");
+        assert_eq!(run(twist.clone(), drill(cycle), 8.0), (false, vec![]), "{cycle:?}");
+        assert!(run(Tool { center_cutting: Some(false), ..twist.clone() }, drill(cycle), 8.0).0, "{cycle:?}");
+    }
+    assert!(!run(flat(8.0), drill(DrillCycleKind::Tap), 8.0).0, "a tap goes into a hole that is there");
+    // A 9 mm bore turns the tool round 1 mm: its middle never leaves the core. A 14 mm one clears it.
+    let bore = OpKind::Bore { pitch: 0.5, direction: Direction::Climb };
+    assert_eq!(run(flat(8.0), bore.clone(), 9.0), (false, vec![PLUNGE_INTO_SOLID.to_string()]));
+    assert_eq!(run(may, bore.clone(), 9.0), (false, vec![]));
+    assert_eq!(run(flat(8.0), bore, 14.0), (false, vec![]));
+}
+
+#[test]
+fn whether_a_tool_cuts_at_its_centre_goes_by_its_kind_until_it_is_said() {
+    let t = |kind| Tool::new(1, "t", kind, 6.0).cuts_at_centre();
+    assert!(!t(ToolKind::FlatEnd) && !t(ToolKind::BullNose { corner_radius: 1.0 }));
+    assert!(t(ToolKind::BallEnd) && t(ToolKind::Drill { tip_angle_deg: 118.0 }) && t(ToolKind::Chamfer { tip_angle_deg: 90.0 }));
+    // A design saved before the property reads as not said, and is saved as it was.
+    let old = serde_json::to_value(flat(6.0)).unwrap();
+    assert!(old.get("center_cutting").is_none());
+    let mut said = old.clone();
+    said["center_cutting"] = serde_json::json!(true);
+    let back: Tool = serde_json::from_value(said).unwrap();
+    assert!(back.cuts_at_centre() && serde_json::from_value::<Tool>(old).unwrap() == flat(6.0));
+}
+
 #[test]
 fn kinds_list_their_defaults_and_fixed_choices() {
     use crate::ops::{OpKind, variants};

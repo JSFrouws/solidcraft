@@ -273,7 +273,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("cam.operation.laser_engrave", "Laser Engrave", op_laser_engrave).at("MANUFACTURE", "LASER").icon("cam").params(OP_PARAMS),
     CommandSpec::new("cam.tool.add", "Add Tool", tool_add).at("MANUFACTURE", "SETUP")
         .icon("cam")
-        .params("name; kind: flat | ball | bull | chamfer | drill | spot | tapered_ball; diameter (mm); corner_radius? (bull); tip_angle_deg? (chamfer, drill, spot; default 90 / 118); tip_radius? and taper_angle_deg? (tapered_ball); number? (T word); flute_length?, overall_length?, shank_diameter?, holder_diameter?, flutes?; feeds?: {spindle_rpm, cutting, plunge, ramp, lead_in, lead_out, retract, clockwise, coolant: flood | mist | air | through_tool | off}: adds a tool to the design's library. Returns the tool with its id"),
+        .params("name; kind: flat | ball | bull | chamfer | drill | spot | tapered_ball; diameter (mm); corner_radius? (bull); tip_angle_deg? (chamfer, drill, spot; default 90 / 118); tip_radius? and taper_angle_deg? (tapered_ball); number? (T word); flute_length?, overall_length?, shank_diameter?, holder_diameter?, flutes?; center_cutting?: bool (whether the tool may go straight down into solid material; default true for drills, pointed tools and ball ends, false for flat and bull); feeds?: {spindle_rpm, cutting, plunge, ramp, lead_in, lead_out, retract, clockwise, coolant: flood | mist | air | through_tool | off}: adds a tool to the design's library. Returns the tool with its id"),
     CommandSpec::new("cam.tool.kit", "Tool Kit", tool_kit)
         .at("MANUFACTURE", "SETUP")
         .icon("cam")
@@ -385,6 +385,8 @@ fn merge_json(base: &mut Value, over: &Value, skip: &[&str]) {
 fn tool_json(t: &Tool, uses: usize) -> Value {
     let mut v = serde_json::to_value(t).unwrap_or(Value::Null);
     v["uses"] = json!(uses);
+    // Said or not, what the checks go by.
+    v["center_cutting"] = json!(t.cuts_at_centre());
     v
 }
 
@@ -485,7 +487,10 @@ fn tool_set(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         current.kind
     };
-    let mut v = serde_json::to_value(&Tool { kind, ..current.clone() }).map_err(|e| EngineError::Other(e.to_string()))?;
+    // Whether the old kind cut at its centre says nothing of the new one.
+    let same = std::mem::discriminant(&kind) == std::mem::discriminant(&current.kind);
+    let center_cutting = current.center_cutting.filter(|_| same);
+    let mut v = serde_json::to_value(&Tool { kind, center_cutting, ..current.clone() }).map_err(|e| EngineError::Other(e.to_string()))?;
     merge_json(&mut v, p, &["id", "tool", "kind", "corner_radius", "tip_angle_deg", "tip_radius", "taper_angle_deg"]);
     let tool: Tool = serde_json::from_value(v).map_err(|e| bad(cmd, format!("tool fields: {e}")))?;
     tool.validate().map_err(|e| engine_err(cmd, e))?;
@@ -2528,7 +2533,13 @@ impl GenerateJob {
                     Step::Generate { id, name, kind, tool_id, oriented, prepared } => {
                         report(GenerateEvent::Started(id));
                         let tool = prepared.tool.clone();
-                        let g = Arc::new(compute(*prepared, job.stock_map.as_ref()));
+                        let op = prepared.op.clone();
+                        let mut g = compute(*prepared, job.stock_map.as_ref());
+                        // The stock is in the setup's frame: a tilted operation's entries are not.
+                        if let Some(issue) = cam::ops::check_entries(&op, &tool, &g.toolpath, job.stock_map.as_ref().filter(|_| !oriented)) {
+                            g.notice.issue(issue);
+                        }
+                        let g = Arc::new(g);
                         if !oriented && needed {
                             sweep(&mut job.stock_map, &tool, &g.toolpath);
                         }

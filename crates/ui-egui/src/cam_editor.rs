@@ -891,6 +891,8 @@ fn tool_fields(ui: &mut egui::Ui, draft: &mut Value, inputs: &mut Inputs, uses: 
     if let Some(new) = kinds.get(k).filter(|c| **c != current) {
         let diameter = tl.get("diameter").and_then(Value::as_f64).unwrap_or(3.0);
         tl.retain(|key, _| !TOOL_KIND_KEYS.contains(&key.as_str()));
+        // What the old kind was said to do is not known of the new one.
+        tl.remove("center_cutting");
         tl.insert("kind".into(), json!(new));
         if let Value::Object(d) = tool_kind_default(new, diameter) {
             tl.extend(d);
@@ -912,8 +914,19 @@ fn tool_fields(ui: &mut egui::Ui, draft: &mut Value, inputs: &mut Inputs, uses: 
             value(ui, inputs, key, label, v, None);
         }
     }
+    // Not said, it shows what the kind can be counted on for; only a click says it.
+    if current != "laser" {
+        let by_kind = || serde_json::from_value::<cam::tool::ToolKind>(Value::Object(tl.clone())).is_ok_and(|k| k.cuts_at_centre());
+        let was = tl.get("center_cutting").and_then(Value::as_bool).unwrap_or_else(by_kind);
+        let mut may = was;
+        crate::ui_kit::checkbox(ui, tr("cam.tool.center_cutting"), &mut may).on_hover_text(tr("cam.tool.center_cutting_hint"));
+        if may != was {
+            tl.insert("center_cutting".into(), json!(may));
+        }
+    }
     // The fields this form knows; anything newer goes under More.
     let known = [
+        "center_cutting",
         "name",
         "number",
         "length_offset",

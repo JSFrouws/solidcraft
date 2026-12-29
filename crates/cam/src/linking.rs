@@ -262,88 +262,68 @@ impl Linker<'_> {
                 Ramp::Helix { angle_deg, .. } if region.is_none() => {
                     // No region to keep a helix inside: ramp along the pass itself.
                     let angle = angle_deg.clamp(0.1, 45.0).to_radians();
-                    let along = ramp_track(pass, false, depth / angle.tan(), self.tolerance);
-                    let Some(first) = along.first() else { return Ok(()) };
-                    let first_xy = Vec2::new(first.x, first.y);
-                    self.approach(tp, first_xy, from_z)?;
-                    tp.push(Move::new(MoveKind::Ramp, Vec3::new(first.x, first.y, from_z), f.ramp))?;
-                    let total: f64 = along.windows(2).map(|w| Vec2::new(w[0].x, w[0].y).dist(Vec2::new(w[1].x, w[1].y))).sum();
-                    let mut run = 0.0;
-                    for w in along.windows(2) {
-                        run += Vec2::new(w[0].x, w[0].y).dist(Vec2::new(w[1].x, w[1].y));
-                        let zz = from_z - depth * (run / total.max(1e-9)).min(1.0);
-                        tp.push(Move::new(MoveKind::Ramp, Vec3::new(w[1].x, w[1].y, zz), f.ramp))?;
-                    }
-                    tp.push(Move::new(MoveKind::Link, Vec3::new(entry_xy.x, entry_xy.y, z), f.cutting))?;
+                    self.ramp_along(tp, pass, false, angle, from_z, entry_xy)?;
                 }
                 Ramp::Helix { diameter, angle_deg } => {
                     // Helix about a centre inside the region, of the given diameter (default: a
                     // size that fits the tool's flat tip, so the centre is cut too).
                     let r_tool = self.tool.radius();
-                    let mut d = if diameter > 0.0 { diameter } else { (self.tool.flat_radius() * 1.5).max(r_tool * 0.5) };
-                    // A helix narrower than a quarter of the tool is no better than a plunge
-                    // and takes thousands of moves to descend: plunge instead.
-                    let least = (r_tool * 0.5).max(self.tolerance * 4.0);
-                    if let Some(r) = region {
-                        // Shrink until the helix circle stays inside the region. The helix turns
-                        // about a centre beside the start point (the start lies on the circle),
-                        // so that circle is the one to test.
-                        let helix_circle = |d: f64| start_xy - Vec2::new(d * 0.5, 0.0);
-                        let mut tries = 0;
-                        while tries < 8 && d >= least && !circle_inside(r, helix_circle(d), d * 0.5, self.tolerance) {
-                            d *= 0.5;
-                            tries += 1;
-                        }
-                        if !circle_inside(r, helix_circle(d), d * 0.5, self.tolerance) {
-                            d = 0.0;
-                        }
-                    }
-                    if d < least {
-                        self.approach(tp, entry_xy, from_z)?;
-                        tp.push(Move::new(MoveKind::Plunge, Vec3::new(entry_xy.x, entry_xy.y, z), f.plunge))?;
-                    } else {
+                    let d = if diameter > 0.0 { diameter } else { (self.tool.flat_radius() * 1.5).max(r_tool * 0.5) };
+                    // A narrower helix leaves what is under the tool's middle standing (or, with
+                    // teeth there, is no better than a plunge and takes thousands of moves).
+                    let least = self.tool.least_ramp_width().max(self.tolerance * 4.0);
+                    // The helix turns about a centre beside the start point (the start lies on
+                    // its circle), and that circle must stay inside the region: towards -x where
+                    // it fits, shrunk if need be, else on whichever side it does.
+                    let fits = |d: f64, side: Vec2| region.is_none_or(|r| circle_inside(r, start_xy + side * (d * 0.5), d * 0.5, self.tolerance));
+                    let sizes = || (0..8).map(|k| d * 0.5f64.powi(k)).take_while(|d| *d >= least).chain((d > least).then_some(least));
+                    const SIDES: usize = 16;
+                    let helix = sizes().map(|d| (d, Vec2::new(-1.0, 0.0))).find(|(d, side)| fits(*d, *side)).or_else(|| {
+                        sizes()
+                            .flat_map(|d| {
+                                (1..SIDES).map(move |k| (d, Vec2::from_angle(std::f64::consts::PI + k as f64 / SIDES as f64 * std::f64::consts::TAU)))
+                            })
+                            .find(|(d, side)| fits(*d, *side))
+                    });
+                    let angle = angle_deg.clamp(0.1, 45.0).to_radians();
+                    if let Some((d, side)) = helix {
                         let radius = d * 0.5;
-                        let angle = angle_deg.clamp(0.1, 45.0).to_radians();
-                        let centre = start_xy - Vec2::new(radius, 0.0);
+                        let centre = start_xy + side * radius;
+                        // The angle the start point lies at, seen from the centre.
+                        let a_start = if side.y == 0.0 && side.x < 0.0 { 0.0 } else { (side * -1.0).angle() };
                         let drop_per_turn = std::f64::consts::TAU * radius * angle.tan();
                         let turns = (depth / drop_per_turn).max(1e-6);
                         let seg_per_turn = polyline::arc_segments(radius, std::f64::consts::TAU, self.tolerance).max(12);
                         let n = ((turns * seg_per_turn as f64).ceil() as usize).clamp(1, 200_000);
-                        let first = centre + Vec2::new(radius, 0.0);
+                        let first = centre + Vec2::from_angle(a_start) * radius;
                         self.approach(tp, first, from_z)?;
                         tp.push(Move::new(MoveKind::Ramp, Vec3::new(first.x, first.y, from_z), f.ramp))?;
                         for k in 1..=n {
                             let t = k as f64 / n as f64;
-                            let a = t * turns * std::f64::consts::TAU;
+                            let a = a_start + t * turns * std::f64::consts::TAU;
                             let p = centre + Vec2::from_angle(a) * radius;
                             tp.push(Move::new(MoveKind::Ramp, Vec3::new(p.x, p.y, from_z - depth * t), f.ramp))?;
                         }
                         // Finish the circle flat so the floor of the helix is cut.
                         let flat = seg_per_turn;
-                        let a0 = turns * std::f64::consts::TAU;
+                        let a0 = a_start + turns * std::f64::consts::TAU;
                         for k in 1..=flat {
                             let a = a0 + k as f64 / flat as f64 * std::f64::consts::TAU;
                             let p = centre + Vec2::from_angle(a) * radius;
                             tp.push(Move::new(MoveKind::Ramp, Vec3::new(p.x, p.y, z), f.ramp))?;
                         }
                         tp.push(Move::new(MoveKind::Link, Vec3::new(entry_xy.x, entry_xy.y, z), f.cutting))?;
+                    } else if reach(pass, depth / angle.tan()) >= least {
+                        // No room for a helix: down along the pass, which is where the tool goes.
+                        self.ramp_along(tp, pass, false, angle, from_z, entry_xy)?;
+                    } else {
+                        self.approach(tp, entry_xy, from_z)?;
+                        tp.push(Move::new(MoveKind::Plunge, Vec3::new(entry_xy.x, entry_xy.y, z), f.plunge))?;
                     }
                 }
                 Ramp::Zigzag { angle_deg } | Ramp::Profile { angle_deg } => {
                     let angle = angle_deg.clamp(0.1, 45.0).to_radians();
-                    let along = ramp_track(pass, matches!(self.linking.ramp, Ramp::Zigzag { .. }), depth / angle.tan(), self.tolerance);
-                    let Some(first) = along.first() else { return Ok(()) };
-                    let first_xy = Vec2::new(first.x, first.y);
-                    self.approach(tp, first_xy, from_z)?;
-                    tp.push(Move::new(MoveKind::Ramp, Vec3::new(first.x, first.y, from_z), f.ramp))?;
-                    let total: f64 = along.windows(2).map(|w| Vec2::new(w[0].x, w[0].y).dist(Vec2::new(w[1].x, w[1].y))).sum();
-                    let mut run = 0.0;
-                    for w in along.windows(2) {
-                        run += Vec2::new(w[0].x, w[0].y).dist(Vec2::new(w[1].x, w[1].y));
-                        let zz = from_z - depth * (run / total.max(1e-9)).min(1.0);
-                        tp.push(Move::new(MoveKind::Ramp, Vec3::new(w[1].x, w[1].y, zz), f.ramp))?;
-                    }
-                    tp.push(Move::new(MoveKind::Link, Vec3::new(entry_xy.x, entry_xy.y, z), f.cutting))?;
+                    self.ramp_along(tp, pass, matches!(self.linking.ramp, Ramp::Zigzag { .. }), angle, from_z, entry_xy)?;
                 }
             }
         }
@@ -353,6 +333,26 @@ impl Linker<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Down from `from_z` to the pass's level along the pass (back and forth over its start when
+    /// `zigzag`), ending where it begins, then to `entry`.
+    fn ramp_along(&self, tp: &mut Toolpath, pass: &Pass, zigzag: bool, angle: f64, from_z: f64, entry: Vec2) -> Result<()> {
+        let Some(z) = pass.points.first().map(|p| p.z) else { return Ok(()) };
+        let depth = (from_z - z).max(0.0);
+        let f = &self.tool.feeds;
+        let along: Vec<Vec2> = ramp_track(pass, zigzag, depth / angle.tan(), self.tolerance).iter().map(|p| Vec2::new(p.x, p.y)).collect();
+        let Some(&first) = along.first() else { return Ok(()) };
+        self.approach(tp, first, from_z)?;
+        tp.push(Move::new(MoveKind::Ramp, Vec3::new(first.x, first.y, from_z), f.ramp))?;
+        let total: f64 = along.windows(2).map(|w| w[0].dist(w[1])).sum();
+        let mut run = 0.0;
+        for w in along.windows(2) {
+            run += w[0].dist(w[1]);
+            let zz = from_z - depth * (run / total.max(1e-9)).min(1.0);
+            tp.push(Move::new(MoveKind::Ramp, Vec3::new(w[1].x, w[1].y, zz), f.ramp))?;
+        }
+        tp.push(Move::new(MoveKind::Link, Vec3::new(entry.x, entry.y, z), f.cutting))
     }
 
     /// Cuts along the pass (the tool is at its first point).
@@ -410,6 +410,23 @@ impl Linker<'_> {
         }
         Ok(())
     }
+}
+
+/// How far from its start the first `length` mm of a pass get.
+fn reach(pass: &Pass, length: f64) -> f64 {
+    let Some(&start) = pass.points.first() else { return 0.0 };
+    let (mut far, mut left, mut at) = (0.0f64, length, start);
+    for p in pass.points.iter().skip(1) {
+        let d = at.dist(*p);
+        let q = if d > left { at + (*p - at) * (left / d) } else { *p };
+        far = far.max(q.dist(start));
+        left -= d;
+        if left <= 0.0 {
+            break;
+        }
+        at = *p;
+    }
+    far
 }
 
 /// Whether a circle lies inside the region.
@@ -627,7 +644,13 @@ pub fn guard_links_and_entries(tp: &mut Toolpath, lk: &Linker, stock: &mut crate
         }
         // Going straight down from `from` to `m.to`.
         let depth = cuts.depth(stock, tool, from, m.to, stepdown);
-        let deep = depth > stepdown * 1.1 + tol;
+        // A tool that cannot cut at its middle ramps into any material under that.
+        let deep = depth > stepdown * 1.1 + tol
+            || (!tool.cuts_at_centre() && depth > least_solid(tool) && {
+                cuts.sweep_near(stock, tool, from, m.to);
+                let middle = Tool { diameter: tool.diameter * CORE + 3.0 * stock.map.cell, ..tool.clone() };
+                stock.engagement(&middle, from, m.to, stepdown).0 > least_solid(tool)
+            });
         let track = match ramp_tan {
             Some(t) if deep => entry_track(moves.get(i + 1..).unwrap_or_default(), m.to, stepdown / (2.0 * t) * 0.9),
             _ => Vec::new(),
@@ -717,6 +740,79 @@ fn highest_under(stock: &crate::simulate::StockMap, tool: &Tool, a: Vec3, b: Vec
     top
 }
 
+/// The part of a tool's diameter, about its axis, that only a tool with teeth at its centre cuts
+/// going straight down.
+const CORE: f64 = 0.5;
+
+/// The least material under a tool's middle that counts as solid: thinner than that (what a
+/// finish pass takes off a floor) the hollow in the tool's end takes in.
+fn least_solid(tool: &Tool) -> f64 {
+    (tool.diameter * 0.05).max(0.1)
+}
+
+/// An entry that drills: straight down (or round a circle too narrow to clear it) with solid
+/// material under the tool's middle ([`solid_entries`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolidEntry {
+    /// The index of the move (the last one, of a ramp) in its toolpath.
+    pub move_index: usize,
+    /// Where it ends, and how much material it goes down through (mm).
+    pub at: Vec3,
+    pub depth: f64,
+}
+
+/// The feed moves of a 3-axis toolpath that go straight down into solid material: `stock` as the
+/// operations before it leave it, less what the toolpath's own moves have cut by then (worked out
+/// from the moves themselves, so a tool finer than the stock map's cells is judged right).
+/// A ramp that travels less than [`Tool::least_ramp_width`] across clears nothing under a tool
+/// that cannot cut there, and counts as straight down.
+pub fn solid_entries(tp: &Toolpath, tool: &Tool, stock: &crate::simulate::StockMap) -> Vec<SolidEntry> {
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let moves = &tp.moves;
+    let mut before = Unswept::new(tool.radius());
+    let mut out: Vec<SolidEntry> = Vec::new();
+    // The ramp going on: its first move, and its extent in XY.
+    let mut ramp: Option<(usize, Vec2, Vec2)> = None;
+    let mut ramp_moves: Vec<(Vec3, Vec3)> = Vec::new();
+    let descends = |a: Vec3, b: Vec3| b.z < a.z - 1e-9;
+    for (i, m) in moves.iter().enumerate().skip(1) {
+        let Some(a) = moves.get(i - 1).map(|p| p.to) else { continue };
+        if m.kind == MoveKind::Rapid || (m.axis - up).len() > 1e-6 {
+            continue;
+        }
+        let (a2, b2) = (Vec2::new(a.x, a.y), Vec2::new(m.to.x, m.to.y));
+        if descends(a, m.to) && a2.dist(b2) < 1e-6 {
+            let depth = before.solid_under(stock, tool, b2, a.z, m.to.z);
+            if depth > least_solid(tool) {
+                out.push(SolidEntry { move_index: i, at: m.to, depth });
+            }
+        } else if !tool.cuts_at_centre() && m.kind == MoveKind::Ramp && descends(a, m.to) {
+            let (first, lo, hi) = ramp.unwrap_or((i, a2, a2));
+            ramp = Some((first, Vec2::new(lo.x.min(b2.x), lo.y.min(b2.y)), Vec2::new(hi.x.max(b2.x), hi.y.max(b2.y))));
+            ramp_moves.push((a, m.to));
+            let goes_on = moves.get(i + 1).is_some_and(|n| n.kind == MoveKind::Ramp && descends(m.to, n.to) && (n.axis - up).len() <= 1e-6);
+            if goes_on {
+                continue;
+            }
+            if let Some((_, lo, hi)) = ramp.take()
+                && (hi.x - lo.x).max(hi.y - lo.y) < tool.least_ramp_width() * 0.98
+            {
+                let top = ramp_moves.first().map_or(a.z, |r| r.0.z);
+                let depth = before.solid_under(stock, tool, (lo + hi) * 0.5, top, m.to.z);
+                if depth > least_solid(tool) {
+                    out.push(SolidEntry { move_index: i, at: m.to, depth });
+                }
+            }
+            for (p, q) in ramp_moves.drain(..) {
+                before.add(p, q);
+            }
+            continue;
+        }
+        before.add(a, m.to);
+    }
+    out
+}
+
 /// Cuts not yet swept into the stock, bucketed by where they are: a check sweeps only those
 /// that can reach the stock under the move it checks (lowering the stock is a minimum, so the
 /// order they are swept in does not matter).
@@ -797,6 +893,47 @@ impl Unswept {
             }
         }
         stock.cut_many(tool, &near);
+    }
+
+    /// The most material between `top` and `z` under the middle of the tool at `c`: the stock's
+    /// own height there, lowered by the cuts added so far.
+    fn solid_under(&self, stock: &crate::simulate::StockMap, tool: &Tool, c: Vec2, top: f64, z: f64) -> f64 {
+        const RINGS: usize = 3;
+        let m = &stock.map;
+        let core = tool.radius() * CORE;
+        let mut left: Vec<(Vec2, f64, f64)> = Vec::new();
+        for ring in 0..=RINGS {
+            for k in 0..(ring * 6).max(1) {
+                let p = c + Vec2::from_angle(k as f64 / (ring * 6).max(1) as f64 * std::f64::consts::TAU) * (core * ring as f64 / RINGS as f64);
+                let (i, j) = (((p.x - m.origin.x) / m.cell).round(), ((p.y - m.origin.y) / m.cell).round());
+                if i < 0.0 || j < 0.0 {
+                    continue;
+                }
+                let (i, j) = (i as usize, j as usize);
+                let Some(h) = m.get(i, j).filter(|h| h.is_finite()) else { continue };
+                // Below the stock's own bottom is air.
+                let low = (z + tool.profile(p.dist(c))).max(stock.floor_at(i, j));
+                if h.min(top) > low + 1e-6 {
+                    left.push((p, h, low));
+                }
+            }
+        }
+        let at = Vec3::new(c.x, c.y, z);
+        let mut seen = std::collections::HashSet::new();
+        for key in self.keys(at, at, 2.0 * self.reach) {
+            if left.is_empty() {
+                break;
+            }
+            for n in self.buckets.get(&key).into_iter().flatten() {
+                let Some(&(a, b)) = self.segs.get(*n as usize).filter(|_| seen.insert(*n)) else { continue };
+                for (p, h, _) in &mut left {
+                    if let Some(cut) = crate::simulate::bottom_over(tool, *p, a, b) {
+                        *h = h.min(cut);
+                    }
+                }
+            }
+        }
+        left.iter().map(|(_, h, low)| h.min(top) - low).fold(0.0, f64::max)
     }
 
     fn sweep_all(&mut self, stock: &mut crate::simulate::StockMap, tool: &Tool) {
