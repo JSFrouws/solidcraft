@@ -2242,7 +2242,13 @@ fn compute(pr: Prepared, rest: Option<&cam::simulate::StockMap>) -> Generated {
         rep.add_to(&mut notice);
     }
     // To the WCS.
-    let tp_wcs = tp.transformed(|p| orient.to_world(p), |a| orient.dir_to_world(a));
+    let mut tp_wcs = tp.transformed(|p| orient.to_world(p), |a| orient.dir_to_world(a));
+    // (The stock is in the setup's frame: a tilted operation's entries are not.)
+    if let Some(stock) = rest.filter(|_| op.orientation.is_none())
+        && let Err(e) = cam::ops::ramp_finishing_entries(&op, &tool, &mut tp_wcs, stock, &mut notice)
+    {
+        notice.issue(Issue::error("generation_failed", e.to_string()));
+    }
     let stats = tp_wcs.stats(machine.rapid_feed, None);
     if op.kind.axes() > machine.axis_count() {
         notice.issue(
