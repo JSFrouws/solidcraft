@@ -269,8 +269,7 @@ are not checked (`entries_unchecked`).
 ## Gentle tips
 
 A finishing contour that runs round a thin, sharp tip breaks it off in a weak material, such as
-softwood across its fibre. `gentle_tips` gives each tip of `max_angle_deg` (30) or sharper passes
-of its own. It is off unless asked for (in the app: **Thin tips** in the operation's form, and the
+softwood across its fibre. `gentle_tips` gives the tips that need it passes of their own. It is off unless asked for (in the app: **Thin tips** in the operation's form, and the
 fibre direction under **Material** in the setup's):
 
 - Each side of the tip is cut on its own, starting in the air `start_clearance` (2 mm) off the
@@ -278,18 +277,37 @@ fibre direction under **Material** in the setup's):
   round the tip. The end of a rounded or cut-off tip is cut half with each side.
 - The depth steps are `stepdown` (1.5 mm) and the cutting feed is `feed` (default half the
   tool's cutting feed).
+- Which tips get them depends on the cutter, on the angle of the tip, and on the side of the tip
+  that is nearest to the direction of the fibre:
+  - The fibre runs between the two sides, or along one: never. The fibre holds such a tip together.
+  - From there to 30 degrees off the fibre: tips up to an angle that rises evenly from the first
+    value in the table to the second.
+  - 30 degrees or more off the fibre, up to straight across it: tips up to the second value.
+
+  | Widest diameter of the cutter | Just off the fibre | From 30 degrees off it |
+  |---|---|---|
+  | 4 mm or less | 12 degrees | 40 degrees |
+  | 8 mm | 15 degrees | 50 degrees |
+  | 18 mm or more | 25 degrees | 60 degrees |
+
+  Diameters in between get angles in between. These are values judged from general tests in softwood
+  with an 8 mm cutter. They are not narrowed down by tests, and those for other cutters are
+  estimates. `max_angle_deg` (0: by this table) sets the second value yourself; the first is then
+  at most that.
 - `left_first` cuts the left side before the right one. With `slow_thickness` above 0 the tip feed
   holds only until the tip is that thick; the rest of the pass runs at the tool's cutting feed.
 - `roughing_speed` (0.7) is the share of the cutting feed at which the roughing beside a tip runs:
-  the ring or pass next to the wall, and the pass round the tip. Farther from the tip, and from the
+  the ring or pass next to the wall, and the pass round the tip. This is done at every tip up to
+  the second value in the table, so also at those that are then finished as usual. Farther from the tip, and from the
   wall, the roughing keeps its feed. 1 turns this off.
 - `wall_step` (0, at most 0.2 mm either way) changes the distance from the wall at each depth
   step. Above 0 the first step cuts to size and each deeper one stays that much further off, so
   the tool clears the wall above it and the part gets thicker towards the bottom. Below 0 the
   first step stays off and each deeper one comes closer, and the last cuts the whole wall to size.
-- The treatment ends where the part is `thickness_across` (5 mm) thick for a tip that points
-  across the fibre, `thickness_along` (2.5 mm) for one along it, and in between for a direction in
-  between (by the sine of the angle). The setup's `fibre_deg` is the fibre's direction in degrees
+- The treatment ends where the part is `thickness_across` thick for a tip that points across the
+  fibre, `thickness_along` for one along it, and in between for a direction in between (by the sine
+  of the angle). Both are 0 by default, which takes 5/8 and 5/16 of the cutter's diameter: 5 and
+  2.5 mm for an 8 mm cutter, so a larger cutter treats a longer part of the tip. The setup's `fibre_deg` is the fibre's direction in degrees
   from X; without it every tip counts as across the fibre.
 - There the tip pass curves off the surface on an arc, `exit_offset` (0.3 mm) off it after
   `exit_distance` (10 mm). The normal finish curves on along the same arc, and both cut the last
@@ -315,7 +333,8 @@ until the tip is thick enough between the teeth too.
 The angle is measured between the tip's sides from 2 to 6 mm behind its point, so a tip that is
 rounded or cut off over up to 3 mm, or ragged because the outline was read off a grid, still counts
 as one. The notice has the number of tips (`gentle_tips`), the
-sharpest angle and the feed, and warns about tips with no room beside them for the passes
+sharpest angle and the feed, the number of sharp tips that are finished as usual by the rule above
+(`gentle_tips_usual`), and warns about tips with no room beside them for the passes
 (`gentle_tips_no_room`, finished as usual) and passes that end without the arc
 (`gentle_tips_no_arc`).
 

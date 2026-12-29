@@ -21,10 +21,12 @@ use crate::{CamError, Result};
 #[serde(default)]
 pub struct GentleTips {
     pub enabled: bool,
-    /// Tips of this angle or sharper are treated.
+    /// The bluntest tip that is treated, one across the fibre (0: by the cutter's diameter). Nearer
+    /// to the fibre only sharper ones are ([`Rule::limit`]).
     pub max_angle_deg: f64,
     /// A tip is treated from its point to where it is this thick: a tip that points along the
-    /// fibre, and one that points across it. A direction in between gets a value in between.
+    /// fibre, and one that points across it (0: by the cutter's diameter). A direction in between
+    /// gets a value in between.
     pub thickness_along: f64,
     pub thickness_across: f64,
     /// Depth of each step at the tips.
@@ -56,9 +58,9 @@ impl Default for GentleTips {
     fn default() -> Self {
         GentleTips {
             enabled: false,
-            max_angle_deg: 30.0,
-            thickness_along: 2.5,
-            thickness_across: 5.0,
+            max_angle_deg: 0.0,
+            thickness_along: 0.0,
+            thickness_across: 0.0,
             stepdown: 1.5,
             feed: 0.0,
             start_clearance: 2.0,
@@ -87,9 +89,9 @@ impl GentleTips {
                 Err(CamError::Param(format!("gentle_tips.{what} must be between {lo} and {hi}, got {x}")))
             }
         };
-        ok("max_angle_deg", self.max_angle_deg, 1.0, 90.0)?;
-        ok("thickness_along", self.thickness_along, 0.1, 1000.0)?;
-        ok("thickness_across", self.thickness_across, 0.1, 1000.0)?;
+        ok("max_angle_deg", self.max_angle_deg, 0.0, 90.0)?;
+        ok("thickness_along", self.thickness_along, 0.0, 1000.0)?;
+        ok("thickness_across", self.thickness_across, 0.0, 1000.0)?;
         ok("stepdown", self.stepdown, 0.01, 1000.0)?;
         ok("feed", self.feed, 0.0, 1e6)?;
         ok("start_clearance", self.start_clearance, 0.0, 100.0)?;
@@ -116,16 +118,6 @@ impl GentleTips {
         self.wall_step.abs() * steps as f64
     }
 
-    /// How thick a tip pointing along `axis` must be before the normal finish takes over.
-    /// Without a fibre direction every tip counts as across the fibre.
-    pub fn thickness(&self, axis: Vec2, fibre: Option<Vec2>) -> f64 {
-        let across = match (axis.normalized(), fibre.and_then(|f| f.normalized())) {
-            (Some(a), Some(f)) => (a.x * f.y - a.y * f.x).abs().min(1.0),
-            _ => 1.0,
-        };
-        self.thickness_along + (self.thickness_across - self.thickness_along) * across
-    }
-
     /// How far off the surface the arc is `x` after leaving it, for an arc `length` long.
     fn arc(&self, x: f64, length: f64) -> f64 {
         let h = self.exit_offset.min(length);
@@ -135,6 +127,70 @@ impl GentleTips {
         let r = (length * length + h * h) / (2.0 * h);
         let x = x.clamp(0.0, length);
         r - (r * r - x * x).max(0.0).sqrt()
+    }
+}
+
+/// The bluntest tips that are treated, by the cutter's diameter (mm): the angle with one side just
+/// off the fibre, and the one with that side [`STEEP`] off it or more. Between the diameters, and
+/// between the two sides, in proportion. Judged from a series of tests in softwood with an 8 mm
+/// cutter, not measured; the values for the other two diameters are estimates.
+const ANGLES: [(f64, f64, f64); 3] = [(4.0, 12.0, 40.0), (8.0, 15.0, 50.0), (18.0, 25.0, 60.0)];
+/// The side nearest to the fibre is this far off it where the full angle holds (degrees).
+const STEEP: f64 = 30.0;
+/// Where the treatment ends, in cutter diameters: for a tip along the fibre, and across it. 2.5
+/// and 5 mm with the 8 mm cutter of the tests.
+const THICK: (f64, f64) = (0.3125, 0.625);
+
+/// Which tips are treated and how far, for one cutter and one direction of the fibre.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rule {
+    /// The direction of the fibre. Not known: every tip counts as across it.
+    pub fibre: Option<Vec2>,
+    /// The bluntest tip that is treated, with a side just off the fibre and far off it (degrees).
+    pub angle_along: f64,
+    pub angle_across: f64,
+    /// Thickness at which the treatment ends, for a tip along the fibre and across it (mm).
+    pub thickness_along: f64,
+    pub thickness_across: f64,
+}
+
+impl Rule {
+    /// The rule of `set` for a cutter `diameter` wide at its widest.
+    pub fn new(set: &GentleTips, diameter: f64, fibre: Option<Vec2>) -> Rule {
+        let or = |own: f64, by_cutter: f64| if own > 0.0 { own } else { by_cutter };
+        let [first, _, last] = ANGLES;
+        let d = diameter.clamp(first.0, last.0);
+        let (a, b) = if d <= ANGLES[1].0 { (first, ANGLES[1]) } else { (ANGLES[1], last) };
+        let t = (d - a.0) / (b.0 - a.0);
+        let angle_across = or(set.max_angle_deg, a.2 + (b.2 - a.2) * t);
+        Rule {
+            fibre: fibre.and_then(|f| f.normalized()),
+            angle_along: (a.1 + (b.1 - a.1) * t).min(angle_across),
+            angle_across,
+            thickness_along: or(set.thickness_along, THICK.0 * diameter),
+            thickness_across: or(set.thickness_across, THICK.1 * diameter),
+        }
+    }
+
+    /// The bluntest tip pointing along `axis` that is treated, for one of `angle` (degrees). None
+    /// is when the fibre runs between its sides, or along one: it holds such a tip together.
+    pub fn limit(&self, axis: Vec2, angle: f64) -> f64 {
+        let (Some(f), Some(a)) = (self.fibre, axis.normalized()) else { return self.angle_across };
+        let off = (a.x * f.y - a.y * f.x).abs().atan2(a.dot(f).abs()).to_degrees();
+        let side = off - angle * 0.5;
+        if side <= 1e-6 {
+            return 0.0;
+        }
+        self.angle_along + (self.angle_across - self.angle_along) * (side / STEEP).min(1.0)
+    }
+
+    /// How thick a tip pointing along `axis` must be before the normal finish takes over.
+    pub fn thickness(&self, axis: Vec2) -> f64 {
+        let across = match (axis.normalized(), self.fibre) {
+            (Some(a), Some(f)) => (a.x * f.y - a.y * f.x).abs().min(1.0),
+            _ => 1.0,
+        };
+        self.thickness_along + (self.thickness_across - self.thickness_along) * across
     }
 }
 
@@ -162,8 +218,9 @@ const WIDEST: f64 = 3.0 * std::f64::consts::PI / 180.0;
 /// The next saw tooth of a flank is looked for this far along it (mm).
 const TOOTH: f64 = 20.0;
 /// Its peak may be this much nearer to the tip's axis than the last one (of that distance), and
-/// lie this far outside the widest angle a tip may have (radians).
+/// lie this far outside the tip's angle, or this one if that is wider (radians).
 const TOOTH_IN: f64 = 0.1;
+const TOOTH_ANGLE: f64 = 30.0 * std::f64::consts::PI / 180.0;
 const TOOTH_OUT: f64 = 5.0 * std::f64::consts::PI / 180.0;
 /// A pass that ends at an outside corner runs on this far (mm).
 const RUN_OFF: f64 = 3.0;
@@ -189,6 +246,9 @@ pub struct Tip {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plan {
     pub tips: Vec<Tip>,
+    /// Sharp tips the normal finish goes round, by the [`Rule`]. Their passes are only the stretch
+    /// of it on either side, where the roughing before it must be gentle.
+    pub usual: Vec<Tip>,
     /// What is left of the pass: open pieces, with the material on their left.
     pub pieces: Vec<Vec<Vec2>>,
     /// Tips left to the normal finish because their own passes would cut into the part, and
@@ -349,7 +409,7 @@ struct Axis {
 impl Axis {
     /// The axis of the tip between the points `i` and `j`, and those two brought back to the end
     /// of the tip where they are on a tooth beside it.
-    fn new(lp: &Track, i: usize, j: usize, max_angle: f64) -> (Axis, usize, usize) {
+    fn new(lp: &Track, i: usize, j: usize, angle: f64) -> (Axis, usize, usize) {
         let total = lp.total();
         let after = |k: usize| (lp.at[k] - lp.at[i]).rem_euclid(total);
         // The point halfway between two, and one that far back between the sides.
@@ -365,7 +425,7 @@ impl Axis {
         let first = end().min_by(|a, b| after(*a).total_cmp(&after(*b))).unwrap_or(i);
         let last = end().max_by(|a, b| after(*a).total_cmp(&after(*b))).unwrap_or(j);
         let (point, into) = between(first, last);
-        let axis = Axis { point, into, lean: max_angle * 0.5 + TOOTH_OUT };
+        let axis = Axis { point, into, lean: angle.max(TOOTH_ANGLE) * 0.5 + TOOTH_OUT };
         // On a side, not on the tip's end: no farther beside the end than a side leans.
         let beside = |k: usize, end: usize| {
             let v = lp.pts[k] - lp.pts[end];
@@ -537,8 +597,8 @@ struct Work {
 
 /// The angle between the sides of a tip at length `s`, measured between `BACK` and `to` along the
 /// outline on either side of it, when it is one: sides that close towards a point, or towards an
-/// end at most `BLUNT` wide.
-fn angle_at(lp: &Track, s: f64, to: f64, max_angle: f64) -> Option<f64> {
+/// end at most `BLUNT` wide. With it, the direction the tip points in.
+fn angle_at(lp: &Track, s: f64, to: f64, max_angle: f64) -> Option<(f64, Vec2)> {
     let (r1, r0) = (lp.point(s - to), lp.point(s - BACK));
     let (l0, l1) = (lp.point(s + BACK), lp.point(s + to));
     // Along the right side to the tip, and along the left side to it.
@@ -554,12 +614,12 @@ fn angle_at(lp: &Track, s: f64, to: f64, max_angle: f64) -> Option<f64> {
         && cross(u, across) > 0.0
         && across.len() <= BLUNT * 1.1
         && l1.dist(r1) > lp.point(s + mid).dist(lp.point(s - mid)) + 0.01)
-        .then_some(angle)
+        .then(|| (angle, u.normalized().unwrap_or(u) + w.normalized().unwrap_or(w)))
 }
 
-/// The sharp tips of a loop with the material on its left: the first and last point of each,
-/// and its angle (radians).
-fn find(lp: &Track, max_angle: f64) -> Vec<(usize, usize, f64)> {
+/// The sharp tips of a loop with the material on its left: the first and last point of each, its
+/// angle (radians) and the direction it points in.
+fn find(lp: &Track, max_angle: f64) -> Vec<(usize, usize, f64, Vec2)> {
     let n = lp.pts.len();
     let total = lp.total();
     let count = ((total / 0.25).ceil() as usize).clamp(8, 40_000);
@@ -568,7 +628,7 @@ fn find(lp: &Track, max_angle: f64) -> Vec<(usize, usize, f64)> {
     let is: Vec<bool> = (0..count).map(|k| angle(k as f64 * step).is_some()).collect();
     // Runs of samples on a tip; its point is the middle of the run.
     let Some(start) = is.iter().position(|x| !x) else { return Vec::new() };
-    let mut out: Vec<(usize, usize, f64)> = Vec::new();
+    let mut out: Vec<(usize, usize, f64, Vec2)> = Vec::new();
     let mut k = 0;
     while k < count {
         let mut len = 0;
@@ -582,7 +642,7 @@ fn find(lp: &Track, max_angle: f64) -> Vec<(usize, usize, f64)> {
         let s = (start + k) as f64 * step + (len - 1) as f64 * step * 0.5;
         k += len;
         // The middle of a run may miss by a sample where the run is patchy.
-        let Some(angle) = angle(s).or_else(|| angle(s + step * 0.5)) else { continue };
+        let Some((angle, points)) = angle(s).or_else(|| angle(s + step * 0.5)) else { continue };
         // Where the outline leaves the direction of the sides.
         let (u, w) = (lp.point(s - BACK) - lp.point(s - BACK_TO[1]), lp.point(s + BACK_TO[1]) - lp.point(s + BACK));
         let bends = |a: Vec2, b: Vec2| (a.x * b.y - a.y * b.x).atan2(a.dot(b)).abs() > CORNER;
@@ -606,20 +666,22 @@ fn find(lp: &Track, max_angle: f64) -> Vec<(usize, usize, f64)> {
                 if gap(o.1, j) <= BLUNT {
                     o.1 = j;
                 }
-                o.2 = o.2.max(angle);
+                if angle > o.2 {
+                    (o.2, o.3) = (angle, points);
+                }
             }
-            None => out.push((i, j, angle)),
+            None => out.push((i, j, angle, points)),
         }
     }
     out
 }
 
 /// Takes the sharp tips out of a finishing pass. `loops` are the part's outlines and `ring` one
-/// loop of the tool centre `d` off them, all with the material on their left; `fibre` is the
-/// direction of the material's fibre. `room`, when known, is where the tool centre may be: the
+/// loop of the tool centre `d` off them, all with the material on their left; `rule` says which
+/// tips are treated, and how far. `room`, when known, is where the tool centre may be: the
 /// passes stay inside it, and start closer to the tip where they must. `None` when the ring has
-/// no tip to treat.
-pub fn plan(loops: &[Poly], ring: &[Vec2], d: f64, set: &GentleTips, fibre: Option<Vec2>, tol: f64, room: Option<&[Poly]>) -> Result<Option<Plan>> {
+/// no sharp tip.
+pub fn plan(loops: &[Poly], ring: &[Vec2], d: f64, set: &GentleTips, rule: &Rule, tol: f64, room: Option<&[Poly]>) -> Result<Option<Plan>> {
     set.check()?;
     let Some(track) = Track::new(ring) else { return Ok(None) };
     let grid = SegmentGrid::new(loops);
@@ -636,11 +698,13 @@ pub fn plan(loops: &[Poly], ring: &[Vec2], d: f64, set: &GentleTips, fibre: Opti
     let mut works: Vec<(Work, Work, Tip)> = Vec::new();
     for lp in loops {
         let Some(lp) = Track::new(lp) else { continue };
-        let max_angle = set.max_angle_deg.to_radians();
-        let found: Vec<_> = find(&lp, max_angle).into_iter().map(|(i, j, angle)| (Axis::new(&lp, i, j, max_angle), angle)).collect();
+        let found: Vec<_> = find(&lp, rule.angle_across.to_radians())
+            .into_iter()
+            .map(|(i, j, angle, points)| (Axis::new(&lp, i, j, angle), angle.to_degrees(), points))
+            .collect();
         let n = lp.pts.len();
         let mut in_tip = vec![false; n];
-        for ((_, i, j), _) in &found {
+        for ((_, i, j), ..) in &found {
             let mut k = *i;
             loop {
                 in_tip[k] = true;
@@ -650,7 +714,7 @@ pub fn plan(loops: &[Poly], ring: &[Vec2], d: f64, set: &GentleTips, fibre: Opti
                 k = (k + 1) % n;
             }
         }
-        for ((middle, i, j), angle) in found {
+        for ((middle, i, j), angle, points) in found {
             let whole = [Flank::new(&lp, i, -1.0, &in_tip, &middle), Flank::new(&lp, j, 1.0, &in_tip, &middle)];
             let mut flanks = whole.clone();
             for f in &mut flanks {
@@ -661,13 +725,14 @@ pub fn plan(loops: &[Poly], ring: &[Vec2], d: f64, set: &GentleTips, fibre: Opti
             if starts[0].1 > NEAR && starts[1].1 > NEAR {
                 continue;
             }
+            let usual = angle > rule.limit(points, angle) + 1e-6;
             if starts[0].1 > NEAR || starts[1].1 > NEAR {
-                out.no_room += 1;
+                out.no_room += usize::from(!usual);
                 continue;
             }
             // From the tip to where the part is thick enough.
             let axis = (flanks[0].heading() + flanks[1].heading()) * -1.0;
-            let want = set.thickness(axis, fibre);
+            let want = rule.thickness(axis);
             // By the length along the flanks; with saw teeth, whose sides need not match, by the
             // length along the axis, as thick as it is at least from there on.
             let toothed = flanks.iter().any(|f| f.teeth > 0.0);
@@ -680,6 +745,17 @@ pub fn plan(loops: &[Poly], ring: &[Vec2], d: f64, set: &GentleTips, fibre: Opti
             let mut reach = 0.0;
             while reach < longest && thick(reach) < want {
                 reach += step;
+            }
+            let inside = middle.point + middle.into;
+            if usual {
+                // From the middle of the way round its point.
+                let half = (starts[1].0 - starts[0].0).rem_euclid(track.total()) * 0.5;
+                let [right, left] = [0, 1].map(|k| {
+                    let (f, s0) = (&flanks[k], starts[k].0);
+                    track.walk(s0 - f.sign * half, half + reach.min(f.len()).max(step), f.sign)
+                });
+                out.usual.push(Tip { right, left, inside, angle_deg: angle, thickness: thick(reach.min(longest)), slow: f64::INFINITY });
+                continue;
             }
             let work = |k: usize| -> Work {
                 let (f, s0) = (&flanks[k], starts[k].0);
@@ -786,13 +862,12 @@ pub fn plan(loops: &[Poly], ring: &[Vec2], d: f64, set: &GentleTips, fibre: Opti
             } else {
                 f64::INFINITY
             };
-            let inside = middle.point + middle.into;
-            let tip = Tip { right, left, inside, angle_deg: angle.to_degrees(), thickness: thick(reach.min(longest)), slow };
+            let tip = Tip { right, left, inside, angle_deg: angle, thickness: thick(reach.min(longest)), slow };
             works.push((r, l, tip));
         }
     }
     if works.is_empty() {
-        return Ok(if out.no_room > 0 { Some(Plan { pieces: Vec::new(), ..out }) } else { None });
+        return Ok(if out.no_room > 0 || !out.usual.is_empty() { Some(Plan { pieces: Vec::new(), ..out }) } else { None });
     }
     works.sort_by(|a, b| a.1.s0.total_cmp(&b.1.s0));
     // Between a tip's left flank and the next tip's right one, the normal finish.

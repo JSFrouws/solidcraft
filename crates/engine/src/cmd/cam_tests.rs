@@ -95,16 +95,17 @@ fn tools_setups_and_operations_are_stored_in_the_design() {
 
 #[test]
 fn gentle_tips_follow_the_setups_fibre_direction() {
-    // A 20 degree tooth, 50 mm long, pointing along x: with the fibre along it the contour's tip
-    // passes end where it is 5 mm thick, with the fibre across it (or not known) at 10 mm.
+    // A 20 degree tooth, 50 mm long, pointing along x: with the fibre 15 degrees off it the
+    // contour's tip passes end where it is 6.3 mm thick, with the fibre across it (or not known)
+    // at 10 mm. With the fibre along it there are none.
     let mut s = block();
     let flat = add_flat(&mut s, 8.0);
     let setup = run(
         &mut s,
         "cam.setup.create",
-        json!({"machine": TEST_MILL.clone(), "fibre_deg": 0, "stock": {"mode": "fixed_box", "min": [-40, -40, 0], "max": [80, 40, 10]}}),
+        json!({"machine": TEST_MILL.clone(), "fibre_deg": 15, "stock": {"mode": "fixed_box", "min": [-40, -40, 0], "max": [80, 40, 10]}}),
     );
-    assert_eq!(setup["fibre_deg"], 0.0);
+    assert_eq!(setup["fibre_deg"], 15.0);
     let setup = setup["id"].as_u64().unwrap();
     let tooth = json!([[60, 0], [10, 8.8163], [10, 20], [-20, 20], [-20, -20], [10, -20], [10, -8.8163]]);
     let op = run(
@@ -127,10 +128,12 @@ fn gentle_tips_follow_the_setups_fibre_direction() {
             .fold(0.0, f64::max)
     };
     let along = reach(&mut s);
+    run(&mut s, "cam.setup.set", json!({"setup": setup, "fibre_deg": 0}));
+    assert_eq!(reach(&mut s), 0.0);
     run(&mut s, "cam.setup.set", json!({"setup": setup, "fibre_deg": 90}));
     let across = reach(&mut s);
     run(&mut s, "cam.setup.set", json!({"setup": setup, "fibre_deg": null}));
-    assert!((across - along - 14.2).abs() < 0.3, "{along} {across}");
+    assert!((across - along - 10.5).abs() < 0.3, "{along} {across}");
     assert!((reach(&mut s) - across).abs() < 1e-9);
     // Off again: no pass at the tips' feed is left. Values out of range are refused.
     run(&mut s, "cam.operation.set", json!({"operation": op, "gentle_tips": false}));

@@ -298,7 +298,7 @@ fn pocket(
         let before = tp.moves.len();
         rings += pocket_level(&mut tp, &lk, &cl, *z, stepover, direction, inside_out, from_z, ctx.tolerance, &skip)?;
         if let Some(g) = &mut gentle {
-            g.cut(&mut tp, before, &lk, &cl, &treated, *z, from_z, stepover, direction)?;
+            g.cut(&mut tp, Some(before), &lk, &cl, &treated, *z, from_z, stepover, direction)?;
         }
         from_z = *z;
     }
@@ -322,8 +322,7 @@ fn pocket(
         // Entered from above: the way from the last ring may lead over an island.
         lk.run(&mut tp, &passes, Some(&wall), ctx.heights.feed)?;
         if let Some(g) = &mut gentle {
-            let before = tp.moves.len();
-            g.cut(&mut tp, before, &lk, &wall, &treated, bottom, ctx.heights.feed, finishing_stepover, direction)?;
+            g.cut(&mut tp, None, &lk, &wall, &treated, bottom, ctx.heights.feed, finishing_stepover, direction)?;
         }
     }
     lk.retract_clearance(&mut tp)?;
@@ -388,7 +387,7 @@ fn adaptive(
         rings += n;
         trochoids += t;
         if let Some(g) = &mut gentle {
-            g.cut(&mut tp, before, &lk, &smoothed, &treated, *z, from_z, load, direction)?;
+            g.cut(&mut tp, Some(before), &lk, &smoothed, &treated, *z, from_z, load, direction)?;
         }
         from_z = *z;
     }
@@ -627,6 +626,7 @@ fn contour(
     }
     let treat = treat && side != Side::On && tabs.0 == 0;
     let tip_feed = gentle.tip_feed(tool);
+    let rule = tips::Rule::new(gentle, tool.diameter, ctx.fibre);
     let mut tips_seen = TipCount::default();
     let mut tip_from = ctx.heights.top;
     // The depth steps at the tips over the whole height, and how many of them are done.
@@ -670,12 +670,12 @@ fn contour(
                     // Everything with the material on its left.
                     let flip = |p: &Poly| -> Poly { if pocket_like { p.iter().rev().copied().collect() } else { p.clone() } };
                     let part: Vec<Poly> = loops.iter().map(flip).collect();
-                    if let Some(plan) = tips::plan(&part, &flip(ring), tip_d, gentle, ctx.fibre, ctx.tolerance, None)? {
+                    if let Some(plan) = tips::plan(&part, &flip(ring), tip_d, gentle, &rule, ctx.tolerance, None)? {
                         // The passes before it that ran beside the tips.
                         let beside = offsets.iter().map(|o| o.0 - extra).filter(|o| *o > 1e-9).fold(f64::INFINITY, f64::min);
                         if beside.is_finite() {
                             let eased = tool.feeds.cutting * gentle.roughing_speed;
-                            tip_passes::slow_beside(&mut tp, before, plan.tips.iter(), beside * tip_passes::BESIDE, eased)?;
+                            tip_passes::slow_beside(&mut tp, before, plan.tips.iter().chain(&plan.usual), beside * tip_passes::BESIDE, eased)?;
                         }
                         tips_seen.add(&plan, *z);
                         // The steps above it, each at its own distance from the wall.
@@ -685,7 +685,7 @@ fn contour(
                             if gentle.wall_step != 0.0 && i + 1 < steps.len() {
                                 let di = d + step_off(i);
                                 for ring in &contour_cl(&loops, side, di, ctx.tolerance)? {
-                                    if let Some(p) = tips::plan(&part, &flip(ring), di, gentle, ctx.fibre, ctx.tolerance, None)? {
+                                    if let Some(p) = tips::plan(&part, &flip(ring), di, gentle, &rule, ctx.tolerance, None)? {
                                         found.extend(p.tips);
                                     }
                                 }
@@ -740,7 +740,7 @@ fn contour(
     notice.value("levels", zs.len());
     notice.value("passes", pass_count);
     if treat {
-        tips_seen.report(gentle, tip_feed, ctx.fibre.is_some(), &mut notice);
+        tips_seen.report(&rule, tip_feed, &mut notice);
     }
     if let Some(placed) = tabs_placed {
         notice.value("tabs_placed", placed);

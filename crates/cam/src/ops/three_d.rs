@@ -551,7 +551,7 @@ fn pocket3d(
             pocket_level(tp, lk, region, z, stepover, direction, true, from_z, ctx.tolerance, &skip)?
         };
         if let Some(g) = &mut gentle {
-            g.cut(tp, before, lk, edge, &treated, z, from_z, stepover, direction)?;
+            g.cut(tp, Some(before), lk, edge, &treated, z, from_z, stepover, direction)?;
         }
         Ok(rings)
     };
@@ -1204,8 +1204,7 @@ fn waterline(
         let mut from_z = ctx.heights.feed;
         for (z, region, found) in &treated {
             // Nothing is known of the stock beside the wall, so no ring round the tip first.
-            let before = tp.moves.len();
-            g.cut(&mut tp, before, &lk, region, found, *z, from_z, 0.0, direction)?;
+            g.cut(&mut tp, None, &lk, region, found, *z, from_z, 0.0, direction)?;
             from_z = *z;
         }
     }

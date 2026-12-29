@@ -860,7 +860,7 @@ fn cut_runs(tp: &Toolpath) -> Vec<(f64, Vec<Vec3>)> {
 fn gentle_tips_cut_each_flank_from_past_the_tip_to_the_thick_part() {
     // A 20 degree tooth, 60 mm long, in a contour 6 mm deep at stepdown 3 with an 8 mm flat.
     // Without a fibre direction the tip is treated until it is 10 mm thick, 28.8 mm along each
-    // flank; with the fibre along the tooth, 5 mm (14.4 mm); at 30 degrees to it, 7.5 mm.
+    // flank; with the fibre at 15 degrees to the tooth, 6.29 mm; at 30 degrees to it, 7.5 mm.
     use crate::ops::{Direction, Side};
     use crate::tips::GentleTips;
     let tool = flat(8.0);
@@ -879,7 +879,7 @@ fn gentle_tips_cut_each_flank_from_past_the_tip_to_the_thick_part() {
         tab_height: 0.0,
     };
     let edge = |p: Vec3| polyline::distance_to_set(std::slice::from_ref(&part), Vec2::new(p.x, p.y));
-    for (fibre, thick) in [(None, 10.0), (Some(0.0), 5.0), (Some(90.0f64), 10.0), (Some(30.0), 7.5)] {
+    for (fibre, thick) in [(None, 10.0), (Some(15.0f64), 5.0 + 5.0 * 15f64.to_radians().sin()), (Some(90.0), 10.0), (Some(30.0), 7.5)] {
         for direction in [Direction::Climb, Direction::Conventional] {
             let mut ctx = ctx_2d(&tool, vec![part.clone()], heights(0.0, -6.0));
             ctx.fibre = fibre.map(|a: f64| Vec2::from_angle(a.to_radians()));
@@ -951,12 +951,12 @@ fn gentle_tips_leave_other_shapes_alone() {
         generate(&o, &ctx).unwrap()
     };
     let on = GentleTips { enabled: true, thickness_along: 5.0, thickness_across: 10.0, ..Default::default() };
-    // A square, a 40 degree tooth, a thin bar with a square end, and the sharp corner of a
+    // A square, a 55 degree tooth, a thin bar with a square end, and the sharp corner of a
     // pocket (which is no tip of the part): the same path as without the setting.
     let bar = vec![v(0.0, -1.0), v(40.0, -1.0), v(40.0, 1.0), v(0.0, 1.0)];
     for (part, side) in [
         (polyline::rect(v(0.0, 0.0), v(30.0, 30.0)), Side::Outside),
-        (tooth(40.0, 60.0), Side::Outside),
+        (tooth(55.0, 30.0), Side::Outside),
         (bar, Side::Outside),
         (tooth(25.0, 60.0), Side::Inside),
     ] {
@@ -1006,7 +1006,7 @@ fn gentle_tips_leave_other_shapes_alone() {
     // A wall beside the tip leaves no room to go down there: as usual, with a warning.
     let ctx = {
         let mut c = ctx_2d(&tool, vec![tooth(20.0, 60.0), polyline::rect(v(8.05, -20.0), v(20.0, 20.0))], heights(0.0, -3.0));
-        c.fibre = Some(v(1.0, 0.0));
+        c.fibre = Some(v(0.0, 1.0));
         c
     };
     let mut o = op(kind(Side::Outside));
@@ -1014,7 +1014,12 @@ fn gentle_tips_leave_other_shapes_alone() {
     let (_, notice) = generate(&o, &ctx).unwrap();
     assert!(notice.issues.iter().any(|i| i.code == "gentle_tips_no_room"), "{notice:?}");
     // Settings out of range are refused, not used.
-    for bad in [GentleTips { stepdown: 0.0, ..on }, GentleTips { exit_offset: f64::NAN, ..on }, GentleTips { max_angle_deg: 200.0, ..on }] {
+    for bad in [
+        GentleTips { stepdown: 0.0, ..on },
+        GentleTips { exit_offset: f64::NAN, ..on },
+        GentleTips { max_angle_deg: 200.0, ..on },
+        GentleTips { thickness_along: -1.0, ..on },
+    ] {
         let ctx = ctx_2d(&tool, vec![tooth(20.0, 60.0)], heights(0.0, -3.0));
         let mut o = op(kind(Side::Outside));
         o.gentle_tips = bad;
@@ -1087,7 +1092,7 @@ fn gentle_tips_wall_step_side_order_and_slow_length() {
 fn tips_are_found_on_a_ragged_outline() {
     // The outline of a part as read off a grid: a 14 degree tooth with steps of up to 0.1 mm and
     // its point missing, with a notch in what is left. One tip, whichever way it points.
-    use crate::tips::{GentleTips, plan};
+    use crate::tips::{GentleTips, Rule, plan};
     let set = GentleTips { enabled: true, max_angle_deg: 30.0, ..Default::default() };
     let v = Vec2::new;
     let h = 7f64.to_radians().tan();
@@ -1101,7 +1106,7 @@ fn tips_are_found_on_a_ragged_outline() {
         let part: Vec<Vec2> = part.iter().map(|p| v(p.x * a.x - p.y * a.y, p.x * a.y + p.y * a.x)).collect();
         assert!(polyline::is_ccw(&part));
         let ring = crate::offset::offset_set(std::slice::from_ref(&part), 4.0, 0.01).unwrap();
-        let found = plan(std::slice::from_ref(&part), &ring[0], 4.0, &set, None, 0.01, None).unwrap().unwrap_or_default();
+        let found = plan(std::slice::from_ref(&part), &ring[0], 4.0, &set, &Rule::new(&set, 8.0, None), 0.01, None).unwrap().unwrap_or_default();
         assert_eq!((found.tips.len(), found.no_room), (1, 0), "{turn}: {found:?}");
         let tip = &found.tips[0];
         assert!(close(tip.angle_deg, 14.0, 4.0), "{turn}: {}", tip.angle_deg);
@@ -5043,7 +5048,9 @@ fn the_pass_round_a_tip_survives_a_narrow_channel() {
     let ring = region.iter().find(|p| polyline::signed_area(p) < 0.0).unwrap();
     let back: Vec<Vec2> = ring.iter().rev().copied().collect();
     let on = crate::tips::GentleTips { enabled: true, feed: 300.0, ..Default::default() };
-    let plan = crate::tips::plan(std::slice::from_ref(&part), &back, 4.0, &on, None, 0.02, Some(&region)).unwrap().unwrap();
+    let plan = crate::tips::plan(std::slice::from_ref(&part), &back, 4.0, &on, &crate::tips::Rule::new(&on, 8.0, None), 0.02, Some(&region))
+        .unwrap()
+        .unwrap();
     assert_eq!(plan.tips.len(), 1);
     let round = crate::ops::tip_passes::round_for_test(&region, ring, &plan.tips[0]).unwrap();
     // It keeps 1.5 mm off the wall ring, and reaches back beside both sides of the tip.
@@ -5078,7 +5085,7 @@ fn saw_tooth(deg: f64, len: f64, pitch: f64, deep: f64, lean: f64) -> Vec<Vec2> 
 fn tip_passes_run_on_over_saw_teeth() {
     // Two rows of saw teeth that meet in a tip, of several sizes and leaning either way: one tip,
     // and its passes go on over the teeth until the tip is 5 mm thick for good.
-    use crate::tips::{GentleTips, plan};
+    use crate::tips::{GentleTips, Rule, plan};
     let set = GentleTips { enabled: true, thickness_along: 5.0, thickness_across: 5.0, ..Default::default() };
     let sizes = [(2.0, 0.3), (3.0, 0.5), (4.0, 0.5), (4.0, 1.0), (6.0, 1.0), (10.0, 1.0), (10.0, 2.0), (15.0, 2.0)];
     for (deg, lean) in [(14.0, 0.15), (14.0, 0.85), (20.0, 0.15), (20.0, 0.85), (28.0, 0.15), (28.0, 0.85)] {
@@ -5086,7 +5093,7 @@ fn tip_passes_run_on_over_saw_teeth() {
             let name = format!("{deg} degrees, teeth of {pitch} x {deep} mm leaning {lean}");
             let part = saw_tooth(deg, 60.0, pitch, deep, lean);
             let ring = &crate::offset::offset_set(std::slice::from_ref(&part), 4.0, 0.01).unwrap()[0];
-            let p = plan(std::slice::from_ref(&part), ring, 4.0, &set, None, 0.01, None).unwrap().unwrap();
+            let p = plan(std::slice::from_ref(&part), ring, 4.0, &set, &Rule::new(&set, 8.0, None), 0.01, None).unwrap().unwrap();
             assert_eq!((p.tips.len(), p.no_room, p.pieces.len()), (1, 0, 1), "{name}");
             let tip = &p.tips[0];
             // Without teeth the tip is this thick here; with them not before.
@@ -5114,9 +5121,144 @@ fn tip_passes_run_on_over_saw_teeth() {
     let arrow = [v(0.0, 0.0), v(-20.0, 3.5), v(-19.0, 1.5), v(-34.0, 1.5), v(-34.0, 30.0), v(-60.0, 30.0)];
     let part: Vec<Vec2> = arrow.iter().copied().chain(arrow.iter().skip(1).rev().map(|p| v(p.x, -p.y))).collect();
     let ring = &crate::offset::offset_set(std::slice::from_ref(&part), 1.0, 0.01).unwrap()[0];
-    let p = plan(std::slice::from_ref(&part), ring, 1.0, &GentleTips { thickness_across: 9.0, ..set }, None, 0.01, None).unwrap().unwrap();
+    let p = plan(std::slice::from_ref(&part), ring, 1.0, &set, &Rule { thickness_across: 9.0, ..Rule::new(&set, 8.0, None) }, 0.01, None)
+        .unwrap()
+        .unwrap();
     assert_eq!(p.tips.len(), 1);
     assert!(p.tips[0].right.iter().chain(&p.tips[0].left).all(|q| q.x > -23.5), "{:?}", p.tips);
+}
+
+#[test]
+fn the_fibre_and_the_cutter_decide_which_tips_are_treated() {
+    // Treated or not by the angle of the tip, the side nearest to the fibre and the cutter: with
+    // the fibre between the sides or along one, never; from there the limit rises over 30 degrees.
+    use crate::tips::{GentleTips, Rule};
+    let set = GentleTips { enabled: true, ..Default::default() };
+    let x = Vec2::new(1.0, 0.0);
+    for (diameter, along, across) in [(4.0, 12.0, 40.0), (6.0, 13.5, 45.0), (8.0, 15.0, 50.0), (13.0, 20.0, 55.0), (18.0, 25.0, 60.0)] {
+        let rule = Rule::new(&set, diameter, Some(x * 3.0));
+        for angle in [5.0, 20.0, 45.0] {
+            // How far the tip is off the fibre, for the side nearest to it at `side`.
+            for (side, limit) in [(-2.0, 0.0), (0.0, 0.0), (0.001, along), (15.0, (along + across) * 0.5), (30.0, across), (60.0, across)] {
+                let off = side + angle * 0.5;
+                for a in [off, -off, 180.0 - off, 180.0 + off] {
+                    let got = rule.limit(Vec2::from_angle(f64::to_radians(a)), angle);
+                    assert!(close(got, limit, 0.01), "{diameter} mm, {angle} at {a}: {got}, not {limit}");
+                }
+            }
+        }
+        assert_eq!(Rule::new(&set, diameter, None).limit(x, 20.0), across);
+        assert!(close(rule.thickness(x), diameter * 0.3125, 1e-9) && close(rule.thickness(Vec2::new(0.0, 1.0)), diameter * 0.625, 1e-9));
+    }
+    // Smaller and larger cutters get the angles of the nearest one; own values go first.
+    assert_eq!(Rule::new(&set, 1.0, None).angle_across, 40.0);
+    assert_eq!(Rule::new(&set, 50.0, None).angle_along, 25.0);
+    let own = Rule::new(&GentleTips { max_angle_deg: 10.0, thickness_along: 3.0, ..set }, 8.0, None);
+    assert_eq!((own.angle_along, own.angle_across, own.thickness_along, own.thickness_across), (10.0, 10.0, 3.0, 5.0));
+
+    // On a contour, whichever way the tooth is turned: the angle, how far it is off the fibre and
+    // the cutter, and whether it gets passes of its own.
+    let kind = OpKind::Contour2d {
+        side: crate::ops::Side::Outside,
+        stepdown: 3.0,
+        direction: Default::default(),
+        roughing_passes: 1,
+        roughing_stepover: 3.0,
+        finishing_passes: 1,
+        finishing_stepover: 0.0,
+        tabs: 0,
+        tab_width: 0.0,
+        tab_height: 0.0,
+    };
+    for (angle, off, diameter, treated) in [
+        (20.0, 0.0, 8.0, false),
+        (20.0, 9.0, 8.0, false),
+        (20.0, 12.0, 8.0, false),
+        (20.0, 16.0, 8.0, true),
+        (20.0, 90.0, 8.0, true),
+        (10.0, 3.0, 8.0, false),
+        (10.0, 7.0, 8.0, true),
+        (45.0, 40.0, 8.0, false),
+        (45.0, 60.0, 8.0, true),
+        (20.0, 14.0, 4.0, false),
+        (20.0, 14.0, 18.0, true),
+        (35.0, 40.0, 4.0, false),
+        (35.0, 40.0, 8.0, true),
+        (55.0, 90.0, 18.0, true),
+    ] {
+        let tool = flat(diameter);
+        let feed = tool.feeds.cutting;
+        for turn in [0.0, 100.0, 217.0] {
+            let a = Vec2::from_angle(f64::to_radians(turn));
+            let part: Vec<Vec2> = tooth(angle, 30.0).iter().map(|p| Vec2::new(p.x * a.x - p.y * a.y, p.x * a.y + p.y * a.x)).collect();
+            let mut ctx = ctx_2d(&tool, vec![part], heights(0.0, -3.0));
+            ctx.fibre = Some(Vec2::from_angle(f64::to_radians(turn + off)));
+            let mut o = op(kind.clone());
+            let plain = generate(&o, &ctx).unwrap().0;
+            o.gentle_tips = set;
+            let (tp, notice) = generate(&o, &ctx).unwrap();
+            let case = format!("{angle} degrees, {off} off the fibre, {diameter} mm, turned {turn}: {notice:?}");
+            assert_eq!(notice.values["gentle_tips"], usize::from(treated), "{case}");
+            assert_eq!(notice.values.get("gentle_tips_usual").is_some(), !treated, "{case}");
+            // The roughing beside it is slower either way.
+            assert!(tp.moves.iter().any(|m| m.kind == MoveKind::Cut && close(m.feed, feed * 0.7, 1e-9)), "{case}");
+            assert_eq!(tp.moves.iter().any(|m| m.kind == MoveKind::Cut && close(m.feed, feed * 0.5, 1e-9)), treated, "{case}");
+            if !treated {
+                // The path is the usual one, and its last pass, next to the wall, keeps its feed.
+                let length = |tp: &Toolpath| tp.stats(5000.0, None).cutting_length;
+                assert!(close(length(&tp), length(&plain), 1e-6), "{case}");
+                for w in tp.moves.windows(2).filter(|w| w[1].kind == MoveKind::Cut) {
+                    let off = polyline::distance_to_set(&ctx.geometry.loops, Vec2::new((w[0].to.x + w[1].to.x) * 0.5, (w[0].to.y + w[1].to.y) * 0.5));
+                    assert!(w[1].feed > feed - 1e-9 || off > diameter * 0.5 + 2.5, "{case}: {off}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_tip_along_the_fibre_keeps_its_ring_and_is_roughed_slower() {
+    // An island with two teeth of 20 degrees, one along the fibre and one across it, in a pocket:
+    // the second gets passes of its own, the ring still goes round the first, at 70 %.
+    use crate::tips::GentleTips;
+    let tool = flat(8.0);
+    let v = Vec2::new;
+    let h = 40.0 * 10f64.to_radians().tan();
+    let part = vec![
+        v(0.0, 0.0),
+        v(-40.0, h),
+        v(-40.0, 20.0),
+        v(-50.0 + h, 20.0),
+        v(-50.0, 60.0),
+        v(-50.0 - h, 20.0),
+        v(-70.0, 20.0),
+        v(-70.0, -20.0),
+        v(-40.0, -20.0),
+        v(-40.0, -h),
+    ];
+    let wall = polyline::rect(v(-95.0, -45.0), v(25.0, 85.0));
+    let mut ctx = ctx_2d(&tool, vec![wall, part], heights(0.0, -3.0));
+    ctx.fibre = Some(v(1.0, 0.0));
+    let feed = tool.feeds.cutting;
+    let pocket = OpKind::Pocket2d { stepover: 3.2, stepdown: 3.0, direction: Default::default(), inside_out: true, finishing_stepover: 0.0 };
+    let adaptive = OpKind::Adaptive2d { optimal_load: 2.5, stepdown: 3.0, minimum_radius: 0.0, direction: Default::default() };
+    for kind in [pocket, adaptive] {
+        let mut o = op(kind);
+        o.gentle_tips = GentleTips { enabled: true, ..Default::default() };
+        let (tp, notice) = generate(&o, &ctx).unwrap();
+        assert_eq!((notice.values["gentle_tips"].as_u64(), notice.values["gentle_tips_usual"].as_u64()), (Some(1), Some(1)), "{notice:?}");
+        let mut round = 0;
+        for w in tp.moves.windows(2).filter(|w| w[1].kind == MoveKind::Cut) {
+            let near = |p: Vec2| polyline::point_segment(p, v(w[0].to.x, w[0].to.y), v(w[1].to.x, w[1].to.y)).0;
+            if near(Vec2::ZERO) < 5.0 {
+                round += 1;
+                assert!(close(w[1].feed, feed * 0.7, 1e-9), "{:?}", w[1]);
+            }
+            assert!(near(v(-50.0, 60.0)) > 4.5 || w[1].feed < feed * 0.71, "{:?}", w[1]);
+            assert!(close(w[1].feed, feed * 0.5, 1e-9) == (w[1].feed < feed * 0.69) && (w[1].feed > feed * 0.6 || w[1].to.y > 15.0), "{:?}", w[1]);
+        }
+        assert!(round > 2, "{round}");
+    }
 }
 
 #[test]

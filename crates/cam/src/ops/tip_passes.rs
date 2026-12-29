@@ -10,7 +10,7 @@ use super::{Direction, levels};
 use crate::linking::{Linker, Pass, Ramp};
 use crate::notice::{Issue, Notice, r3};
 use crate::polyline::{self, Poly, SegmentGrid};
-use crate::tips::{self, GentleTips};
+use crate::tips::{self, GentleTips, Rule};
 use crate::toolpath::{Move, MoveKind, Toolpath};
 use crate::{Result, offset};
 
@@ -31,15 +31,15 @@ pub fn supported(kind: &super::OpKind) -> bool {
 /// The tips an operation treated, per level.
 #[derive(Default)]
 pub(super) struct TipCount {
-    /// Height, tips, tips without room, passes without an arc.
-    levels: Vec<(f64, [usize; 3])>,
+    /// Height, tips, tips without room, passes without an arc, tips finished as usual by the rule.
+    levels: Vec<(f64, [usize; 4])>,
     /// The sharpest tip, and the height of the lowest level that had one.
     sharpest: Option<(f64, f64)>,
 }
 
 impl TipCount {
     pub fn add(&mut self, plan: &tips::Plan, z: f64) {
-        let new = [plan.tips.len(), plan.no_room, plan.no_arc];
+        let new = [plan.tips.len(), plan.no_room, plan.no_arc, plan.usual.len()];
         match self.levels.iter_mut().find(|l| (l.0 - z).abs() < 1e-9) {
             Some(l) => l.1.iter_mut().zip(new).for_each(|(a, b)| *a += b),
             None => self.levels.push((z, new)),
@@ -58,22 +58,29 @@ impl TipCount {
         self.levels.iter().map(|l| l.1[k]).max().unwrap_or(0)
     }
 
-    pub fn report(&self, set: &GentleTips, feed: f64, fibre: bool, notice: &mut Notice) {
-        let (found, no_room, no_arc) = (self.most(0), self.most(1), self.most(2));
+    pub fn report(&self, rule: &Rule, feed: f64, notice: &mut Notice) {
+        let (found, no_room, no_arc, usual) = (self.most(0), self.most(1), self.most(2), self.most(3));
         notice.value("gentle_tips", found);
         if let Some((a, _)) = self.sharpest {
             notice.value("gentle_tips_sharpest_deg", r3(a));
             notice.value("gentle_tips_feed", r3(feed));
         }
-        if found == 0 && no_room == 0 {
-            notice.issue(Issue::info("gentle_tips", format!("no tip of {} degrees or sharper on this contour", r3(set.max_angle_deg))));
+        if found == 0 && no_room == 0 && usual == 0 {
+            notice.issue(Issue::info("gentle_tips", format!("no tip of {} degrees or sharper on this contour", r3(rule.angle_across))));
         }
-        if found > 0 && !fibre && set.thickness_along != set.thickness_across {
+        if usual > 0 {
+            notice.value("gentle_tips_usual", usual);
+            notice.issue(Issue::info(
+                "gentle_tips_usual",
+                format!("{usual} sharp tips are finished as usual: the fibre runs along them, or they are blunt enough for their direction to it"),
+            ));
+        }
+        if found > 0 && rule.fibre.is_none() {
             notice.issue(Issue::info(
                 "gentle_tips_fibre",
                 format!(
                     "the setup has no fibre direction (fibre_deg), so every tip is treated as across the fibre, to {} mm thick",
-                    r3(set.thickness_across)
+                    r3(rule.thickness_across)
                 ),
             ));
         }
@@ -284,7 +291,7 @@ pub(super) struct Treated {
 /// The gentle tips of an operation that clears levels.
 pub(super) struct TipWork {
     set: GentleTips,
-    fibre: Option<Vec2>,
+    rule: Rule,
     tolerance: f64,
     feed: f64,
     /// The top of the first level.
@@ -303,7 +310,7 @@ impl TipWork {
         Ok(Some(TipWork {
             // Every level of an area is cut to its own outline.
             set: GentleTips { wall_step: 0.0, ..op.gentle_tips },
-            fibre: ctx.fibre,
+            rule: Rule::new(&op.gentle_tips, ctx.tool.diameter, ctx.fibre),
             tolerance: ctx.tolerance,
             feed: op.gentle_tips.tip_feed(ctx.tool),
             top,
@@ -318,7 +325,8 @@ impl TipWork {
         self
     }
 
-    /// The rings of a level's edge that go round a sharp tip. `region` is where the centre of a
+    /// The rings of a level's edge that go round a sharp tip to treat (an empty ring: only round tips
+    /// that are finished as usual). `region` is where the centre of a
     /// tool with radius `r` may be, normalized; `is_part` says whether a point beyond its edge
     /// is part (not stock outside the boundary).
     pub fn plan(&mut self, region: &[Poly], r: f64, z: f64, is_part: &dyn Fn(Vec2) -> bool) -> Result<Vec<Treated>> {
@@ -333,29 +341,31 @@ impl TipWork {
         let part = turned(&grown);
         let mut out = Vec::new();
         for (ring, back) in region.iter().zip(turned(region)) {
-            let Some(mut plan) = tips::plan(&part, &back, r, &self.set, self.fibre, self.tolerance, Some(region))? else { continue };
+            let Some(mut plan) = tips::plan(&part, &back, r, &self.set, &self.rule, self.tolerance, Some(region))? else { continue };
             // Both sides of a tip have the part between them.
             if !plan.tips.iter().all(|t| is_part(t.inside)) {
                 continue;
             }
+            plan.usual.retain(|t| is_part(t.inside));
             self.seen.add(&plan, z);
-            if plan.tips.is_empty() {
+            if plan.tips.is_empty() && plan.usual.is_empty() {
                 continue;
             }
             plan.pieces.retain(|p| p.len() > 1);
-            out.push(Treated { ring: ring.clone(), plan });
+            let ring = if plan.tips.is_empty() { Poly::new() } else { ring.clone() };
+            out.push(Treated { ring, plan });
         }
         Ok(out)
     }
 
     /// Cuts the treated rings of the level at `z`, whose other rings are cut. `from_z` is the
     /// level above (or the feed height) and `stepover` how far the ring next to them is. The
-    /// level's other rings are the moves from `rings` on.
+    /// level's other rings are the moves from `rings` on; `None` for a finish, which keeps its feed.
     #[allow(clippy::too_many_arguments)]
     pub fn cut(
         &mut self,
         tp: &mut Toolpath,
-        rings: usize,
+        rings: Option<usize>,
         lk: &Linker,
         region: &[Poly],
         treated: &[Treated],
@@ -368,7 +378,9 @@ impl TipWork {
             return Ok(());
         }
         let (reach, eased) = (stepover * BESIDE, lk.tool.feeds.cutting * self.set.roughing_speed);
-        slow_beside(tp, rings, treated.iter().flat_map(|t| &t.plan.tips), reach, eased)?;
+        if let Some(from) = rings {
+            slow_beside(tp, from, treated.iter().flat_map(|t| t.plan.tips.iter().chain(&t.plan.usual)), reach, eased)?;
+        }
         let edge = SegmentGrid::new(region);
         let slack = 0.02f64.max(self.tolerance * 2.0);
         let inside = |p: Vec2| polyline::set_contains(region, p) || edge.distance(p) <= slack;
@@ -431,14 +443,18 @@ impl TipWork {
             }
             let rest = pieces(&t.plan, z, direction);
             self.passes += rest.len();
+            let from = tp.moves.len();
             cut_rest(tp, lk, &rest, Some(region), from_z)?;
+            if rings.is_some() {
+                slow_beside(tp, from, t.plan.usual.iter(), reach, eased)?;
+            }
         }
         Ok(())
     }
 
     /// What was treated, for the operation's notice.
     pub fn report(&self, op: &crate::setup::Operation, notice: &mut Notice) {
-        self.seen.report(&self.set, self.feed, self.fibre.is_some(), notice);
+        self.seen.report(&self.rule, self.feed, notice);
         if op.gentle_tips.wall_step != 0.0 {
             notice.issue(Issue::info("gentle_tips_wall_step", "wall_step works on 2D contours only: every depth step at the tips cuts to size"));
         }
