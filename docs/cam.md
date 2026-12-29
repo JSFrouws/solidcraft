@@ -252,6 +252,11 @@ With a `helix` ramp the tool turns down beside the point where the pass starts, 
 there is room, smaller if need be; where no helix fits it ramps down along the pass at the same
 angle. Only where there is no room for that either does it go straight down.
 
+Finishing that follows the surface (parallel, scallop, waterlines and the like) goes straight down
+onto the start of each pass. With a tool that does not cut at its centre, and a ramp angle set, it
+ramps in along the pass and back where the roughing left solid material there, never below the pass.
+A pass shorter than half the tool's diameter has no room for that: leave less stock for the finish.
+
 `cam.generate` then checks every operation's way in against the stock as the operations before it
 leave it. Going straight down through air or into a slot already cut is fine. With solid material
 under the middle half of the tool's diameter, deeper than 5 % of the diameter, it reports:

@@ -1890,6 +1890,47 @@ fn plate() -> (Session, u64) {
 }
 
 #[test]
+fn a_finish_after_roughing_that_left_stock_ramps_in_and_can_be_posted() {
+    // 0.5 mm is left on a flat top, then finished with a 6 mm bull nose that does not cut at its
+    // centre: each pass starts on the part, where it used to plunge.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "body_name": "Part"}));
+    let mill = add_flat(&mut s, 6.0);
+    let bull = run(
+        &mut s,
+        "cam.tool.add",
+        json!({"name": "bull", "kind": "bull", "diameter": 6, "corner_radius": 1, "flute_length": 20, "overall_length": 50}),
+    )["id"]
+        .as_u64()
+        .unwrap();
+    let setup =
+        run(&mut s, "cam.setup.create", json!({"machine": TEST_MILL.clone(), "stock": {"mode": "fixed_box", "min": [0, 0, 0], "max": [50, 40, 12]}}))
+            ["id"]
+            .as_u64()
+            .unwrap();
+    run(
+        &mut s,
+        "cam.operation.add",
+        json!({"setup": setup, "type": "pocket3d", "tool": mill, "stepover": 3, "stepdown": 2, "stock_to_leave_axial": 0.5, "heights": {"bottom": 9}}),
+    );
+    let finish = run(
+        &mut s,
+        "cam.operation.add",
+        json!({"setup": setup, "type": "parallel", "tool": bull, "stepover": 3, "heights": {"bottom": 9}, "boundary": {"source": "stock", "containment": "inside"}}),
+    )["id"]
+        .as_u64()
+        .unwrap();
+    let g = run(&mut s, "cam.generate", json!({}));
+    let notice = &g["setups"][0]["operations"][1]["notice"];
+    assert!(!notice.to_string().contains("plunge_into_solid"), "{notice}");
+    assert!(notice["values"]["entries_ramped"].as_u64().is_some_and(|n| n > 0), "{notice}");
+    // Told to plunge, it is still an error.
+    run(&mut s, "cam.operation.set", json!({"operation": finish, "linking": {"ramp": {"type": "plunge"}}}));
+    let g = run(&mut s, "cam.generate", json!({}));
+    assert!(g["setups"][0]["operations"][1]["notice"].to_string().contains("plunge_into_solid"), "{g}");
+}
+
+#[test]
 fn a_tool_that_cannot_cut_at_its_centre_is_stopped_from_drilling_before_posting() {
     let (mut s, setup) = plate();
     let ops = s.doc.manufacture.setup(setup).unwrap().operations.clone();

@@ -3280,6 +3280,14 @@ fn helix_entries_stay_inside_their_region() {
     }
 }
 
+/// A 2D pocket at stepdown 3, its other settings as they are when not given.
+fn pocket_2d(stepover: f64, direction: crate::ops::Direction, inside_out: bool) -> OpKind {
+    serde_json::from_value(
+        serde_json::json!({"type": "pocket2d", "stepover": stepover, "stepdown": 3.0, "direction": direction, "inside_out": inside_out}),
+    )
+    .unwrap()
+}
+
 /// The drilling entries of `tp` into a full block down to `bottom`, and their notice.
 fn entries_into(o: &Operation, ctx: &Context, tp: &Toolpath) -> (usize, Option<crate::notice::Issue>) {
     let stock = StockMap::new(&ctx.stock, 0.25).unwrap();
@@ -3318,7 +3326,7 @@ fn end_mills_ramp_wherever_a_helix_or_a_pass_has_room() {
                 for ramp in ramps {
                     let mut ctx = ctx_2d(&tool, vec![shape.clone()], heights(0.0, -9.0));
                     ctx.stock = block(90.0, 90.0, 12.0);
-                    let mut o = op(OpKind::Pocket2d { stepover: 3.0, stepdown: 3.0, direction, inside_out, finishing_stepover: 0.0 });
+                    let mut o = op(pocket_2d(3.0, direction, inside_out));
                     o.linking.ramp = ramp;
                     let (tp, _) = generate(&o, &ctx).unwrap();
                     assert!(tp.moves.iter().any(|m| m.kind == MoveKind::Ramp && m.to.z < -8.9), "shape {k} is ramped into");
@@ -3355,7 +3363,7 @@ fn a_plunge_where_nothing_else_fits_is_an_error_or_a_warning_by_the_tool() {
         let tool = Tool { center_cutting, ..flat(8.0) };
         let mut ctx = ctx_2d(&tool, vec![rect(Vec2::new(0.0, 0.0), Vec2::new(8.6, 8.6))], heights(0.0, -3.0));
         ctx.stock = block(20.0, 20.0, 12.0);
-        let mut o = op(OpKind::Pocket2d { stepover: 0.0, stepdown: 3.0, direction: Direction::Climb, inside_out: true, finishing_stepover: 0.0 });
+        let mut o = op(pocket_2d(0.0, Direction::Climb, true));
         o.linking.ramp = ramp;
         let (tp, _) = generate(&o, &ctx).unwrap();
         entries_into(&o, &ctx, &tp).1.map(|i| (i.severity, i.code))
@@ -3370,6 +3378,98 @@ fn a_plunge_where_nothing_else_fits_is_an_error_or_a_warning_by_the_tool() {
     // One that can: a warning when a ramp angle is set, nothing when plunging was chosen.
     assert_eq!(run(Some(true), helix), Some((Severity::Warning, code)));
     assert_eq!(run(Some(true), Ramp::Plunge), None);
+}
+
+#[test]
+fn a_ramp_counts_by_how_far_it_goes_whichever_way_it_runs() {
+    use crate::toolpath::Move;
+    // An 8 mm flat that must travel 4 mm to clear its middle, down 0.5 mm into a block: 4.5 mm of
+    // travel is a ramp, 3.5 mm drills, in every direction.
+    let tool = flat(8.0);
+    let stock = StockMap::new(&block(40.0, 40.0, 12.0), 0.5).unwrap();
+    for k in 0..24 {
+        for (length, drills) in [(4.5, false), (3.5, true)] {
+            let start = Vec3::new(15.0, 15.0, 0.0);
+            let d = Vec2::from_angle(k as f64 * std::f64::consts::TAU / 24.0) * length;
+            let mut tp = Toolpath::new();
+            tp.rapid(start).unwrap();
+            tp.push(Move::new(MoveKind::Ramp, Vec3::new(start.x + d.x, start.y + d.y, -0.5), 300.0)).unwrap();
+            assert_eq!(!crate::linking::solid_entries(&tp, &tool, &stock).is_empty(), drills, "{length} mm, direction {k}");
+        }
+    }
+}
+
+#[test]
+fn surface_finishing_ramps_into_what_the_roughing_left() {
+    use crate::linking::Ramp;
+    use crate::ops::{PLUNGE_INTO_SOLID, ramp_finishing_entries};
+    // A wavy surface with 0.6 mm left on it, finished with a 6 mm bull nose that does not cut at
+    // its centre. Every pass used to start with a plunge through that, whatever the ramp setting.
+    let tool = Tool::new(3, "bull", ToolKind::BullNose { corner_radius: 1.0 }, 6.0);
+    let f = |x: f64, y: f64| 8.0 + (x * 0.2).sin() * 1.2 + y * 0.06;
+    let mesh = DropMesh::new(&height_mesh(Vec2::new(0.0, 0.0), Vec2::new(40.0, 30.0), 80, 60, f));
+    let mut ctx = ctx_3d(&tool, &mesh, heights(12.0, 0.0));
+    ctx.stock = StockShape::Box { min: Vec3::new(0.0, 0.0, 0.0), max: Vec3::new(40.0, 30.0, 12.0) };
+    // The passes start on the part, not in the air beside it.
+    ctx.boundary = crate::boundary::Plan::fixed(crate::boundary::Source::Stock, crate::boundary::Containment::Inside);
+    let mut stock = StockMap::new(&ctx.stock, 0.25).unwrap();
+    for j in 0..stock.map.ny {
+        for i in 0..stock.map.nx {
+            let p = stock.map.point(i, j);
+            stock.map.set(i, j, f(p.x, p.y) + 0.6);
+        }
+    }
+    let kinds = ["parallel", "scallop", "spiral", "radial"]
+        .map(|t| serde_json::from_value::<OpKind>(serde_json::json!({"type": t, "stepover": 3.0, "step_deg": 15.0})).unwrap());
+    for kind in kinds {
+        let name = kind.type_name();
+        let mut o = op(kind);
+        o.linking.ramp = Ramp::Helix { diameter: 0.0, angle_deg: 3.0 };
+        let (plain, mut notice) = generate(&o, &ctx).unwrap();
+        let issue = crate::ops::check_entries(&o, &tool, &plain, Some(&stock));
+        assert_eq!(issue.map(|i| i.code), Some(PLUNGE_INTO_SOLID.to_string()), "{name}");
+        let mut tp = plain.clone();
+        ramp_finishing_entries(&o, &tool, &mut tp, &stock, &mut notice).unwrap();
+        assert!(notice.values["entries_ramped"].as_u64().unwrap() > 0, "{name}");
+        assert_eq!(notice.values["moves"], tp.moves.len(), "{name}");
+        // Only a pass too short to clear the tool's middle along it still plunges (the spiral has
+        // one where a corner of the block cuts it off), and that stays an error.
+        let left = crate::linking::solid_entries(&tp, &tool, &stock);
+        assert!(left.len() <= usize::from(name == "spiral"), "{name}: {left:?}");
+        assert_eq!(crate::ops::check_entries(&o, &tool, &tp, Some(&stock)).is_some(), !left.is_empty(), "{name}");
+        for e in left {
+            let pass = tp.moves[e.move_index + 1..].iter().take_while(|m| m.kind == MoveKind::Cut);
+            let far = pass.map(|m| Vec2::new(m.to.x - e.at.x, m.to.y - e.at.y).len()).fold(0.0, f64::max);
+            assert!(far < 3.0, "{name}: {far} mm of pass at {:?}", e.at);
+        }
+        // The passes are the same, and the ramps cut no deeper than they do.
+        let cuts = |tp: &Toolpath| tp.moves.iter().filter(|m| m.kind == MoveKind::Cut).map(|m| m.to).collect::<Vec<_>>();
+        assert_eq!(cuts(&plain), cuts(&tp), "{name}");
+        let (mut a, mut b) = (stock.clone(), stock.clone());
+        simulate(&mut a, &tool, &plain, None, None, None, None, 0.05).unwrap();
+        simulate(&mut b, &tool, &tp, None, None, None, None, 0.05).unwrap();
+        for j in 0..a.map.ny {
+            for i in 0..a.map.nx {
+                let (a, b) = (a.map.get(i, j).unwrap(), b.map.get(i, j).unwrap());
+                assert!(b > a - 0.02, "{name}: {b} under {a}");
+            }
+        }
+        // Another angle to the surface than the pass itself has: at most the one set.
+        for w in tp.moves.windows(2).filter(|w| w[1].kind == MoveKind::Ramp) {
+            let (p, q) = (w[0].to, w[1].to);
+            let run = Vec2::new(q.x - p.x, q.y - p.y).len();
+            let surface = |p: Vec3| ctx.drop(&tool, Vec2::new(p.x, p.y), 0.0).map_or(0.0, |c| c.z);
+            let down = (p.z - surface(p)) - (q.z - surface(q));
+            assert!(down <= run * 3f64.to_radians().tan() + 0.06, "{name}: {down} mm down over {run} mm");
+        }
+        // Told to plunge, or with a tool that may, nothing changes.
+        let mut same = plain.clone();
+        o.linking.ramp = Ramp::Plunge;
+        ramp_finishing_entries(&o, &tool, &mut same, &stock, &mut notice).unwrap();
+        o.linking.ramp = Ramp::default();
+        ramp_finishing_entries(&o, &Tool { center_cutting: Some(true), ..tool.clone() }, &mut same, &stock, &mut notice).unwrap();
+        assert_eq!(same, plain, "{name}");
+    }
 }
 
 #[test]

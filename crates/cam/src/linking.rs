@@ -771,8 +771,9 @@ pub fn solid_entries(tp: &Toolpath, tool: &Tool, stock: &crate::simulate::StockM
     let moves = &tp.moves;
     let mut before = Unswept::new(tool.radius());
     let mut out: Vec<SolidEntry> = Vec::new();
-    // The ramp going on: its first move, and its extent in XY.
-    let mut ramp: Option<(usize, Vec2, Vec2)> = None;
+    // How far the ramp going on spreads where it goes down. Over a wavy surface it may rise
+    // between: that is still one ramp.
+    let mut ramp: Option<Spread> = None;
     let mut ramp_moves: Vec<(Vec3, Vec3)> = Vec::new();
     let descends = |a: Vec3, b: Vec3| b.z < a.z - 1e-9;
     for (i, m) in moves.iter().enumerate().skip(1) {
@@ -786,19 +787,24 @@ pub fn solid_entries(tp: &Toolpath, tool: &Tool, stock: &crate::simulate::StockM
             if depth > least_solid(tool) {
                 out.push(SolidEntry { move_index: i, at: m.to, depth });
             }
-        } else if !tool.cuts_at_centre() && m.kind == MoveKind::Ramp && descends(a, m.to) {
-            let (first, lo, hi) = ramp.unwrap_or((i, a2, a2));
-            ramp = Some((first, Vec2::new(lo.x.min(b2.x), lo.y.min(b2.y)), Vec2::new(hi.x.max(b2.x), hi.y.max(b2.y))));
+        } else if !tool.cuts_at_centre() && m.kind == MoveKind::Ramp && (descends(a, m.to) || ramp.is_some()) {
+            if descends(a, m.to) {
+                let spread = ramp.get_or_insert_with(|| Spread::new(a2));
+                spread.add(a2);
+                spread.add(b2);
+            }
             ramp_moves.push((a, m.to));
-            let goes_on = moves.get(i + 1).is_some_and(|n| n.kind == MoveKind::Ramp && descends(m.to, n.to) && (n.axis - up).len() <= 1e-6);
+            let goes_on = moves
+                .get(i + 1)
+                .is_some_and(|n| n.kind == MoveKind::Ramp && (n.axis - up).len() <= 1e-6 && Vec2::new(n.to.x, n.to.y).dist(b2) >= 1e-6);
             if goes_on {
                 continue;
             }
-            if let Some((_, lo, hi)) = ramp.take()
-                && (hi.x - lo.x).max(hi.y - lo.y) < tool.least_ramp_width() * 0.98
+            if let Some(spread) = ramp.take()
+                && spread.width() < tool.least_ramp_width() * 0.98
             {
-                let top = ramp_moves.first().map_or(a.z, |r| r.0.z);
-                let depth = before.solid_under(stock, tool, (lo + hi) * 0.5, top, m.to.z);
+                let (top, low) = ramp_moves.iter().fold((a.z, m.to.z), |(top, low), r| (top.max(r.0.z), low.min(r.1.z)));
+                let depth = before.solid_under(stock, tool, spread.middle(), top, low);
                 if depth > least_solid(tool) {
                     out.push(SolidEntry { move_index: i, at: m.to, depth });
                 }
@@ -811,6 +817,148 @@ pub fn solid_entries(tp: &Toolpath, tool: &Tool, stock: &crate::simulate::StockM
         before.add(a, m.to);
     }
     out
+}
+
+/// How far a set of points spreads, in each of [`Spread::WAYS`] directions half a turn apart.
+#[derive(Clone, Copy)]
+struct Spread([(f64, f64); Spread::WAYS]);
+
+impl Spread {
+    /// Enough to find the largest distance between two of the points to within half a percent.
+    const WAYS: usize = 16;
+
+    fn new(p: Vec2) -> Spread {
+        let mut s = Spread([(f64::INFINITY, f64::NEG_INFINITY); Self::WAYS]);
+        s.add(p);
+        s
+    }
+
+    fn add(&mut self, p: Vec2) {
+        for (k, (lo, hi)) in self.0.iter_mut().enumerate() {
+            let x = p.dot(Vec2::from_angle(k as f64 / Self::WAYS as f64 * std::f64::consts::PI));
+            (*lo, *hi) = (lo.min(x), hi.max(x));
+        }
+    }
+
+    /// The largest distance between two of the points.
+    fn width(&self) -> f64 {
+        self.0.iter().map(|(lo, hi)| hi - lo).fold(0.0, f64::max)
+    }
+
+    /// The middle of the box around the points.
+    fn middle(&self) -> Vec2 {
+        let mid = |k: usize| self.0.get(k).map_or(0.0, |(lo, hi)| (lo + hi) * 0.5);
+        Vec2::new(mid(0), mid(Self::WAYS / 2))
+    }
+}
+
+/// Turns the straight entries of a finishing toolpath into solid material ([`solid_entries`]) into
+/// ramps of at most `angle_deg`: along the start of the pass they enter and back, raised off it by
+/// ever less, so the tool never goes below the pass. `stock` is as for [`solid_entries`]. An entry
+/// with too little pass after it to clear what is under the tool's middle stays. Returns how many
+/// were changed.
+pub fn ramp_into_passes(tp: &mut Toolpath, tool: &Tool, stock: &crate::simulate::StockMap, angle_deg: f64) -> Result<usize> {
+    let mut entries = solid_entries(tp, tool, stock).into_iter().map(|e| e.move_index).peekable();
+    if entries.peek().is_none() {
+        return Ok(0);
+    }
+    let slope = angle_deg.clamp(0.1, 45.0).to_radians().tan();
+    let xy = |p: Vec3| Vec2::new(p.x, p.y);
+    let moves = std::mem::take(&mut tp.moves);
+    let mut out = Toolpath { moves: Vec::with_capacity(moves.len()), ..tp.clone() };
+    let mut before = Unswept::new(tool.radius());
+    let mut changed = 0;
+    for (i, m) in moves.iter().enumerate() {
+        let k0 = out.moves.len();
+        let from = out.last_position();
+        let here = entries.next_if_eq(&i).is_some();
+        if let Some(a) = from.filter(|_| here && matches!(m.kind, MoveKind::Plunge | MoveKind::Link)) {
+            let after = moves.get(i + 1..).unwrap_or_default();
+            let room = a.z - m.to.z;
+            // The most material under the tool's middle anywhere along a track.
+            let most = |track: &[Vec3]| {
+                let over = |p: Vec3| before.solid_under(stock, tool, xy(p), p.z + room, p.z);
+                track
+                    .windows(2)
+                    .flat_map(|w| {
+                        let n = (w[0].dist(w[1]) / (tool.radius() * 0.5)).ceil().clamp(1.0, 1000.0) as usize;
+                        (0..=n).map(move |k| w[0] + (w[1] - w[0]) * (k as f64 / n as f64))
+                    })
+                    .map(over)
+                    .fold(0.0, f64::max)
+            };
+            // Out and back once where the pass is long enough for the angle, else more often.
+            let width = tool.least_ramp_width();
+            let depth = before.solid_under(stock, tool, xy(m.to), a.z, m.to.z);
+            let track = pass_track(after, m.to, depth / slope * 0.5, width);
+            let high = (most(&track) + least_solid(tool)).min(room);
+            let length: f64 = track.windows(2).map(|w| xy(w[0]).dist(xy(w[1]))).sum();
+            let laps = (high / (length * slope) * 0.5).ceil().max(1.0) * 2.0;
+            let wide = track.iter().skip(1).fold(Spread::new(xy(m.to)), |mut s, p| {
+                s.add(xy(*p));
+                s
+            });
+            if wide.width() >= width * 0.99 && laps <= MAX_RAMP_LAPS {
+                let up = Vec3::new(0.0, 0.0, 1.0);
+                if high < room - 1e-9 {
+                    out.push(Move { to: m.to + up * high, ..*m })?;
+                }
+                let (mut run, mut at) = (0.0, xy(m.to));
+                for lap in 0..laps as usize {
+                    let n = track.len();
+                    for k in 1..n {
+                        let Some(p) = track.get(if lap % 2 == 0 { k } else { n - 1 - k }) else { continue };
+                        run += at.dist(xy(*p));
+                        at = xy(*p);
+                        let left = (high * (1.0 - run / (laps * length))).max(0.0);
+                        out.push(Move::new(MoveKind::Ramp, *p + up * left, tool.feeds.ramp))?;
+                    }
+                }
+                changed += 1;
+            }
+        }
+        if out.moves.len() == k0 {
+            out.push(*m)?;
+        }
+        let mut p = from;
+        for q in out.moves.get(k0..).unwrap_or_default() {
+            if let Some(p) = p.filter(|_| q.kind != MoveKind::Rapid) {
+                before.add(p, q.to);
+            }
+            p = Some(q.to);
+        }
+    }
+    *tp = out;
+    Ok(changed)
+}
+
+/// The start of the pass that `after` cuts from `start` on: `length` mm of it (in XY), or as much
+/// more as it takes to spread over `width`, or all there is.
+fn pass_track(after: &[Move], start: Vec3, length: f64, width: f64) -> Vec<Vec3> {
+    let xy = |p: Vec3| Vec2::new(p.x, p.y);
+    let mut track = vec![start];
+    let mut spread = Spread::new(xy(start));
+    let (mut last, mut left) = (start, length.max(width));
+    for m in after.iter().take_while(|m| m.kind == MoveKind::Cut) {
+        let d = xy(last).dist(xy(m.to));
+        if d > left {
+            let p = last + (m.to - last) * (left / d);
+            let mut with = spread;
+            with.add(xy(p));
+            if with.width() >= width * 0.99 {
+                track.push(p);
+                break;
+            }
+        }
+        left = (left - d).max(0.0);
+        track.push(m.to);
+        spread.add(xy(m.to));
+        last = m.to;
+        if left <= 0.0 && spread.width() >= width * 0.99 {
+            break;
+        }
+    }
+    track
 }
 
 /// Cuts not yet swept into the stock, bucketed by where they are: a check sweeps only those
