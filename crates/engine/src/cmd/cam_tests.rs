@@ -94,6 +94,61 @@ fn tools_setups_and_operations_are_stored_in_the_design() {
 }
 
 #[test]
+fn gentle_tips_follow_the_setups_fibre_direction() {
+    // A 20 degree tooth, 50 mm long, pointing along x: with the fibre along it the contour's tip
+    // passes end where it is 5 mm thick, with the fibre across it (or not known) at 10 mm.
+    let mut s = block();
+    let flat = add_flat(&mut s, 8.0);
+    let setup = run(
+        &mut s,
+        "cam.setup.create",
+        json!({"machine": TEST_MILL.clone(), "fibre_deg": 0, "stock": {"mode": "fixed_box", "min": [-40, -40, 0], "max": [80, 40, 10]}}),
+    );
+    assert_eq!(setup["fibre_deg"], 0.0);
+    let setup = setup["id"].as_u64().unwrap();
+    let tooth = json!([[60, 0], [10, 8.8163], [10, 20], [-20, 20], [-20, -20], [10, -20], [10, -8.8163]]);
+    let op = run(
+        &mut s,
+        "cam.operation.add",
+        json!({"setup": setup, "type": "contour2d", "tool": flat, "side": "outside", "stepdown": 3, "geometry": {"source": "loops", "loops": [tooth]},
+            "heights": {"top": 10, "bottom": 7}, "gentle_tips": {"feed": 123, "thickness_along": 5, "thickness_across": 10}}),
+    )["id"]
+        .as_u64()
+        .unwrap();
+    let reach = |s: &mut Session| -> f64 {
+        run(s, "cam.generate", json!({"setup": setup}));
+        let tp = run(s, "cam.toolpath", json!({"operation": op, "limit": 100000}));
+        tp["moves"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m[0] == "cut" && m.as_array().unwrap().iter().any(|x| x.as_f64() == Some(123.0)))
+            .map(|m| 60.0 - m[1].as_f64().unwrap())
+            .fold(0.0, f64::max)
+    };
+    let along = reach(&mut s);
+    run(&mut s, "cam.setup.set", json!({"setup": setup, "fibre_deg": 90}));
+    let across = reach(&mut s);
+    run(&mut s, "cam.setup.set", json!({"setup": setup, "fibre_deg": null}));
+    assert!((across - along - 14.2).abs() < 0.3, "{along} {across}");
+    assert!((reach(&mut s) - across).abs() < 1e-9);
+    // Off again: no pass at the tips' feed is left. Values out of range are refused.
+    run(&mut s, "cam.operation.set", json!({"operation": op, "gentle_tips": false}));
+    assert_eq!(reach(&mut s), 0.0);
+    for bad in [
+        json!({"stepdown": 0}),
+        json!({"exit_offset": 11}),
+        json!({"wall_step": 1}),
+        json!({"left_first": 3}),
+        json!("yes"),
+        json!({"max_angle_deg": "x"}),
+    ] {
+        assert!(!fails(&mut s, "cam.operation.set", json!({"operation": op, "gentle_tips": bad})).is_empty());
+    }
+    assert!(!fails(&mut s, "cam.setup.set", json!({"setup": setup, "fibre_deg": "east"})).is_empty());
+}
+
+#[test]
 fn block_is_faced_roughed_profiled_and_drilled() {
     let mut s = block();
     let flat = add_flat(&mut s, 6.0);

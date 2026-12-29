@@ -43,6 +43,7 @@ const COMMON: &[&str] = &[
     "stock_to_leave_axial",
     "rest_machining",
     "boundary",
+    "gentle_tips",
     "type",
 ];
 
@@ -320,6 +321,7 @@ pub fn open_new_setup(app: &mut SolveApp) {
         machine: before.map_or_else(cam::machine::Machine::three_axis, |b| b.machine.clone()),
         operations: Vec::new(),
         program: String::new(),
+        fibre_deg: None,
     };
     let Ok(mut v) = serde_json::to_value(&setup) else { return };
     if let Value::Object(o) = &mut v {
@@ -782,6 +784,39 @@ fn fields(ui: &mut egui::Ui, draft: &mut Value, inputs: &mut Inputs, tools: &[(u
             }
         }
     });
+    // Sharp tips on passes of their own, for the kinds that cut walls level by level.
+    if serde_json::from_value::<cam::ops::OpKind>(json!({"type": ty})).is_ok_and(|k| k.treats_tips()) {
+        section(ui, tr("cam.tips.section"), false, |ui| {
+            let was = op.get("gentle_tips").and_then(|g| g.get("enabled")).and_then(Value::as_bool).unwrap_or(false);
+            let mut on = was;
+            crate::ui_kit::checkbox(ui, tr("cam.tips.enable"), &mut on).on_hover_text(tr("cam.tips.enable_hint"));
+            if on != was {
+                // Kept with its values when turned off, so turning it on again finds them.
+                let g = op.entry("gentle_tips").or_insert_with(|| serde_json::to_value(cam::tips::GentleTips::default()).unwrap_or(Value::Null));
+                if let Value::Object(g) = g {
+                    g.insert("enabled".into(), json!(on));
+                }
+            }
+            if let Some(Value::Object(g)) = op.get_mut("gentle_tips").filter(|_| on) {
+                for (key, label) in [
+                    ("max_angle_deg", tr("cam.tips.max_angle")),
+                    ("feed", tr("cam.tips.feed")),
+                    ("stepdown", tr("cam.tips.stepdown")),
+                    ("thickness_across", tr("cam.tips.across")),
+                    ("thickness_along", tr("cam.tips.along")),
+                    ("start_clearance", tr("cam.tips.clearance")),
+                    ("exit_distance", tr("cam.tips.exit_distance")),
+                    ("exit_offset", tr("cam.tips.exit_offset")),
+                    ("left_first", tr("cam.tips.left_first")),
+                    ("roughing_speed", tr("cam.tips.roughing_speed")),
+                ] {
+                    if let Some(v) = g.get_mut(key) {
+                        value(ui, inputs, &format!("gentle_tips.{key}"), label, v, None);
+                    }
+                }
+            }
+        });
+    }
     section(ui, "Orientation", false, |ui| {
         let mut tilted = op.contains_key("orientation");
         crate::ui_kit::checkbox(ui, "Tilted tool axis (3+2)", &mut tilted).on_hover_text("orientation");
@@ -1022,6 +1057,20 @@ fn setup_fields(
             }
         });
     }
+    // Which way the fibre of a wooden stock runs, for the gentle tips.
+    section(ui, tr("cam.setup.material"), false, |ui| {
+        let was = st.get("fibre_deg").is_some_and(Value::is_number);
+        let mut wood = was;
+        crate::ui_kit::checkbox(ui, tr("cam.setup.wood"), &mut wood).on_hover_text("fibre_deg");
+        if wood != was {
+            inputs.text.remove("fibre_deg");
+            inputs.invalid.remove("fibre_deg");
+            st.insert("fibre_deg".into(), if wood { json!(0.0) } else { Value::Null });
+        }
+        if let Some(v) = st.get_mut("fibre_deg").filter(|v| v.is_number()) {
+            value(ui, inputs, "fibre_deg", tr("cam.setup.fibre"), v, None);
+        }
+    });
     // The origin and axes every operation of the setup is measured from.
     if let Some(Value::Object(w)) = st.get_mut("wcs") {
         section(ui, "Origin and axes", true, |ui| {

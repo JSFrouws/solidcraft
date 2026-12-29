@@ -12,6 +12,7 @@ pub mod laser;
 pub mod multi_axis;
 pub(crate) mod scallop_rings;
 pub mod three_d;
+pub(crate) mod tip_passes;
 pub mod turning;
 pub mod two_d;
 
@@ -608,6 +609,11 @@ impl OpKind {
         )
     }
 
+    /// Whether the kind can finish sharp tips on passes of their own ([`crate::tips`]).
+    pub fn treats_tips(&self) -> bool {
+        tip_passes::supported(self)
+    }
+
     /// Every kind, for listings.
     pub const NAMES: &'static [&'static str] = &[
         "face",
@@ -796,6 +802,8 @@ pub struct Context<'a> {
     /// The machining boundary to use ([`crate::boundary`]), and the region once worked out.
     pub boundary: crate::boundary::Plan,
     pub boundary_cache: crate::boundary::Cache,
+    /// Direction of the stock's fibre in the operation frame, when it is known.
+    pub fibre: Option<Vec2>,
     /// The accelerator (GPU) that did part of the work, for the notice; `Default` to start.
     pub accelerated: crate::accel::Used,
 }
@@ -1129,6 +1137,12 @@ pub fn generate(op: &Operation, ctx: &Context) -> Result<(Toolpath, Notice)> {
     notice.value("time_s", r3(st.time_s));
     notice.value("min_z_mm", r3(st.min_z));
     notice.value("max_tilt_deg", r3(st.max_tilt_deg));
+    if !op.gentle_tips.is_off() && !op.kind.treats_tips() {
+        notice.issue(Issue::warning(
+            "gentle_tips",
+            "gentle tips work on 2D contours, 2D pockets and adaptive, 3D roughing and adaptive, and waterlines: this operation ignores the setting",
+        ));
+    }
     if tp.is_empty() {
         notice.issue(Issue::warning("no_toolpath", "the operation produced no moves: check the geometry selection, the heights and the tool size"));
     }

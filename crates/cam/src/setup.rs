@@ -320,6 +320,10 @@ pub struct Operation {
     /// Where the operation may machine (area operations: 3D roughing and finishing).
     #[serde(default)]
     pub boundary: crate::boundary::Boundary,
+    /// Cutting thin, sharp tips on their own passes ([`crate::tips`], for the kinds that
+    /// [`OpKind::treats_tips`]); off unless asked for.
+    #[serde(default, skip_serializing_if = "crate::tips::GentleTips::is_off")]
+    pub gentle_tips: crate::tips::GentleTips,
     #[serde(flatten)]
     pub kind: OpKind,
 }
@@ -351,6 +355,9 @@ pub struct Setup {
     pub machine: Machine,
     #[serde(default)]
     pub operations: Vec<Operation>,
+    /// Direction of the stock's fibre (wood grain) in the WCS's XY plane, degrees from X.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fibre_deg: Option<f64>,
     /// Program number / name for the post.
     #[serde(default)]
     pub program: String,

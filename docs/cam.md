@@ -266,6 +266,63 @@ counts as going straight down. A `drill` operation, other than tapping, with a t
 centre makes no toolpath and gives the error `not_center_cutting`. `cam.verify` fails a part with
 either error, so `cam.post` refuses it. The entries of an operation tilted away from the setup's axis
 are not checked (`entries_unchecked`).
+## Gentle tips
+
+A finishing contour that runs round a thin, sharp tip breaks it off in a weak material, such as
+softwood across its fibre. `gentle_tips` gives each tip of `max_angle_deg` (30) or sharper passes
+of its own. It is off unless asked for (in the app: **Thin tips** in the operation's form, and the
+fibre direction under **Material** in the setup's):
+
+- Each side of the tip is cut on its own, starting in the air `start_clearance` (2 mm) off the
+  tip and cutting towards the thicker part, right and left in turn at each depth. No pass goes
+  round the tip. The end of a rounded or cut-off tip is cut half with each side.
+- The depth steps are `stepdown` (1.5 mm) and the cutting feed is `feed` (default half the
+  tool's cutting feed).
+- `left_first` cuts the left side before the right one. With `slow_thickness` above 0 the tip feed
+  holds only until the tip is that thick; the rest of the pass runs at the tool's cutting feed.
+- `roughing_speed` (0.7) is the share of the cutting feed at which the roughing beside a tip runs:
+  the ring or pass next to the wall, and the pass round the tip. Farther from the tip, and from the
+  wall, the roughing keeps its feed. 1 turns this off.
+- `wall_step` (0, at most 0.2 mm either way) changes the distance from the wall at each depth
+  step. Above 0 the first step cuts to size and each deeper one stays that much further off, so
+  the tool clears the wall above it and the part gets thicker towards the bottom. Below 0 the
+  first step stays off and each deeper one comes closer, and the last cuts the whole wall to size.
+- The treatment ends where the part is `thickness_across` (5 mm) thick for a tip that points
+  across the fibre, `thickness_along` (2.5 mm) for one along it, and in between for a direction in
+  between (by the sine of the angle). The setup's `fibre_deg` is the fibre's direction in degrees
+  from X; without it every tip counts as across the fibre.
+- There the tip pass curves off the surface on an arc, `exit_offset` (0.3 mm) off it after
+  `exit_distance` (10 mm). The normal finish curves on along the same arc, and both cut the last
+  `overlap` (2 mm) on the surface. A side too short for that is cut whole by the tip pass.
+
+It works on the operations that cut walls level by level: 2D contour (side outside or inside, no
+tabs), 2D pocket and 2D adaptive (tips of islands and of the wall), 3D pocket and 3D adaptive
+roughing, and waterlines (`contour3d`). Finishing that follows the surface (scallop, parallel,
+steep and shallow, pencil and the like) ignores it, with a warning.
+
+- A 2D contour changes only its last pass; its roughing passes go round the tip. Leave about
+  1.5 mm in the roughing before it.
+- The clearing operations change the last ring of each level along the part. Where the ring next
+  to it is farther than 1.5 mm from the wall, one pass goes round the tip 1.5 mm off it first. Then
+  the sides are cut, the tool staying down between them, and then the rest of the ring. `wall_step`
+  has no effect here.
+- Roughing that leaves stock leaves it on the tip too: a finish that then goes round the tip at
+  that height pushes on it from both sides again. Leave 0 where no later operation needs it.
+
+A side that is a row of saw teeth is one side: the passes run on over the teeth, up to 20 mm apart,
+until the tip is thick enough between the teeth too.
+
+The angle is measured between the tip's sides from 2 to 6 mm behind its point, so a tip that is
+rounded or cut off over up to 3 mm, or ragged because the outline was read off a grid, still counts
+as one. The notice has the number of tips (`gentle_tips`), the
+sharpest angle and the feed, and warns about tips with no room beside them for the passes
+(`gentle_tips_no_room`, finished as usual) and passes that end without the arc
+(`gentle_tips_no_arc`).
+
+```json
+{"command": "cam.setup.set", "params": {"setup": 1, "fibre_deg": 0}}
+{"command": "cam.operation.set", "params": {"operation": 3, "gentle_tips": {"feed": 300}}}
+```
 
 ## The Manufacture workspace
 

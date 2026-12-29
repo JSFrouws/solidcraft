@@ -7,6 +7,7 @@ use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
 
 use super::scallop_rings::Rule as ScallopRule;
+use super::tip_passes::{self, TipWork};
 use super::two_d::{adaptive_level, pocket_level, raster_passes, round_corners};
 use super::{Context, Direction, OpKind, default_stepover, levels, sample_segment, simplify3};
 use crate::heightmap::HeightMap;
@@ -520,20 +521,40 @@ fn pocket3d(
     let adaptive = matches!(motion, LevelMotion::Adaptive { .. });
     let mut trochoids = 0usize;
     let mut rounded_smaller = 0usize;
-    let mut level = |tp: &mut Toolpath, lk: &Linker, region: &[Poly], z: f64, from_z: f64| -> Result<usize> {
-        if adaptive {
-            let (smoothed, reduced) = round_corners(region, min_r, stepover, ctx.tolerance)?;
-            rounded_smaller += reduced;
-            let (r, t) = adaptive_level(tp, lk, region, &smoothed, z, stepover, direction, from_z, ctx.tolerance)?;
-            trochoids += t;
-            Ok(r)
-        } else {
-            pocket_level(tp, lk, region, z, stepover, direction, true, from_z, ctx.tolerance)
-        }
-    };
     let surf = Surface::build(ctx, &vtool)?;
     let (_, stock_top) = ctx.stock_z();
     let top = ctx.heights.top.min(stock_top);
+    let mut gentle = TipWork::new(op, ctx, top)?;
+    let mut level = |tp: &mut Toolpath, lk: &Linker, region: &[Poly], z: f64, from_z: f64| -> Result<usize> {
+        let region = &polyline::normalize_set(region)[..];
+        let smoothed;
+        let edge = if adaptive {
+            let (s, reduced) = round_corners(region, min_r, stepover, ctx.tolerance)?;
+            rounded_smaller += reduced;
+            smoothed = polyline::normalize_set(&s);
+            &smoothed[..]
+        } else {
+            region
+        };
+        // The part itself stands beyond a tip, not the stock outside the boundary.
+        let treated = match &mut gentle {
+            Some(g) => g.plan(edge, vtool.radius(), z, &|p| surf.map.sample_max(p).is_finite() && surf.map.sample(p) > z)?,
+            None => Vec::new(),
+        };
+        let skip: Vec<Poly> = treated.iter().map(|t| t.ring.clone()).collect();
+        let before = tp.moves.len();
+        let rings = if adaptive {
+            let (r, t) = adaptive_level(tp, lk, region, edge, z, stepover, direction, from_z, ctx.tolerance, &skip)?;
+            trochoids += t;
+            r
+        } else {
+            pocket_level(tp, lk, region, z, stepover, direction, true, from_z, ctx.tolerance, &skip)?
+        };
+        if let Some(g) = &mut gentle {
+            g.cut(tp, before, lk, edge, &treated, z, from_z, stepover, direction)?;
+        }
+        Ok(rings)
+    };
     let bottom = ctx.heights.bottom.max(ctx.model_z().0) + ctx.stock_to_leave_axial;
     let mut zs = levels(top, bottom, stepdown)?;
     if flat_area_detection {
@@ -661,6 +682,9 @@ fn pocket3d(
         notice.value("optimal_load_mm", r3(stepover));
     }
     notice.value("cl_cells", surf.map.z.len());
+    if let Some(g) = &gentle {
+        g.report(op, &mut notice);
+    }
     Ok((tp, notice))
 }
 
@@ -1123,9 +1147,36 @@ fn waterline(
     // Each level is independent: levels run in parallel and are joined in order, top down.
     let clipped = surf.clipped();
     let drop_z = |p: Vec2| ctx.drop(&vtool, p, surf.floor).map_or(surf.floor, |c| c.z);
+    // Sharp tips are cut on passes of their own (not within steep and shallow, whose two halves
+    // finish one surface together).
+    let mut gentle = if surface.is_none() { TipWork::new(op, ctx, top)?.map(|g| g.on_grid(surf.map.cell)) } else { None };
+    let mut treated: Vec<(f64, Vec<Poly>, Vec<tip_passes::Treated>)> = Vec::new();
+    if let Some(g) = &mut gentle {
+        for z in &zs {
+            // Where the tool's centre may be: outside the level's contours.
+            let edge = polyline::normalize_set(&surf.waterlines_on(&clipped, *z, &drop_z, ctx.tolerance));
+            let b = polyline::bounds_of(&edge).inflated(tool.diameter * 4.0);
+            let mut region = vec![polyline::rect(b.min, b.max)];
+            region.extend(edge);
+            let region = polyline::normalize_set(&region);
+            let whole = |ring: &Poly| {
+                ring.iter().all(|p| polyline::set_contains(&surf.boundary, *p) && !surf.near_blocked(*p) && slope_margin(surf, slope_opt, *p) >= 0.0)
+            };
+            let mut found = g.plan(&region, vtool.radius(), *z, &|p| surf.map.sample_max(p).is_finite() && surf.map.sample(p) > *z)?;
+            found.retain(|t| whole(&t.ring));
+            treated.push((*z, region, found));
+        }
+    }
+    let same = |a: &Poly, b: &Poly| {
+        let (a, b) = (polyline::bounds(a), polyline::bounds(b));
+        a.min.dist(b.min) < 1e-9 && a.max.dist(b.max) < 1e-9
+    };
     let per_level = crate::par::map(&zs, |z| {
         let mut passes: Vec<Pass> = Vec::new();
         for loop_ in surf.waterlines_on(&clipped, *z, &drop_z, ctx.tolerance) {
+            if treated.iter().any(|(at, _, found)| at == z && found.iter().any(|t| same(&t.ring, &loop_))) {
+                continue;
+            }
             let oriented = super::orient_for(&loop_, direction, !polyline::is_ccw(&loop_));
             let mut pts: Vec<Vec3> = oriented.iter().map(|p| Vec3::new(p.x, p.y, *z)).collect();
             if let Some(first) = pts.first().copied() {
@@ -1149,10 +1200,22 @@ fn waterline(
     let lk = linker(op, ctx);
     let mut tp = Toolpath::new();
     run_surface_passes(&lk, &mut tp, &passes, ctx, surf, &vtool, stay_down)?;
+    if let Some(g) = &mut gentle {
+        let mut from_z = ctx.heights.feed;
+        for (z, region, found) in &treated {
+            // Nothing is known of the stock beside the wall, so no ring round the tip first.
+            let before = tp.moves.len();
+            g.cut(&mut tp, before, &lk, region, found, *z, from_z, 0.0, direction)?;
+            from_z = *z;
+        }
+    }
     lk.retract_clearance(&mut tp)?;
     let mut notice = Notice::default();
     notice.value("levels", zs.len());
-    notice.value("passes", passes.len());
+    notice.value("passes", passes.len() + gentle.as_ref().map_or(0, |g| g.passes));
+    if let Some(g) = &gentle {
+        g.report(op, &mut notice);
+    }
     Ok((tp, notice))
 }
 
@@ -1945,7 +2008,7 @@ fn horizontal(op: &Operation, ctx: &Context, stepover: f64, direction: Direction
             continue;
         }
         areas += region.iter().filter(|p| polyline::is_ccw(p)).count();
-        pocket_level(&mut tp, &lk, &region, *z, stepover, direction, true, ctx.heights.feed, ctx.tolerance)?;
+        pocket_level(&mut tp, &lk, &region, *z, stepover, direction, true, ctx.heights.feed, ctx.tolerance, &[])?;
         lk.retract(&mut tp)?;
     }
     lk.retract_clearance(&mut tp)?;

@@ -4,12 +4,14 @@
 use solidcore_record::{Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
+use super::tip_passes::{self, TipCount, TipWork, tip_pass};
 use super::{Context, Direction, OpKind, Side, default_stepover, levels, orient_for, start_near};
 use crate::linking::{Linker, Pass};
 use crate::notice::{Issue, Notice, r3};
 use crate::offset;
 use crate::polyline::{self, Poly};
 use crate::setup::Operation;
+use crate::tips;
 use crate::toolpath::{DrillCycle, DrillCycleKind, Move, MoveKind, Toolpath};
 use crate::{CamError, Result};
 
@@ -154,7 +156,8 @@ fn face(
 
 /// Contour-parallel pocketing of `region` (the loops to clear, holes are islands). Shared by
 /// 2D pocketing and each level of 3D roughing. `cl_region` is where the tool centre may be:
-/// the region offset inward by the tool radius (and stock to leave).
+/// the region offset inward by the tool radius (and stock to leave). `skip` are rings of the
+/// region's own edge to leave out (their tips are cut apart).
 #[allow(clippy::too_many_arguments)]
 pub fn pocket_level(
     tp: &mut Toolpath,
@@ -166,6 +169,7 @@ pub fn pocket_level(
     inside_out: bool,
     from_z: f64,
     tol: f64,
+    skip: &[Poly],
 ) -> Result<usize> {
     if cl_region.is_empty() {
         return Ok(0);
@@ -213,6 +217,9 @@ pub fn pocket_level(
     let mut groups: Vec<Vec<(usize, Poly)>> = vec![Vec::new(); outers.len().max(1)];
     for (depth, rings) in family.iter().enumerate() {
         for ring in rings {
+            if depth == 0 && skip.contains(ring) {
+                continue;
+            }
             let probe = polyline::interior_probe(ring);
             let g = outers.iter().position(|o| polyline::contains(o, probe)).unwrap_or(0);
             if let Some(gr) = groups.get_mut(g) {
@@ -269,7 +276,7 @@ fn pocket(
     if ctx.geometry.loops.is_empty() {
         return Err(CamError::Geometry("2D pocket needs closed loops (sketch profiles, faces or explicit loops)".into()));
     }
-    let cl = offset::offset_set(&region, -r, ctx.tolerance)?;
+    let cl = polyline::normalize_set(&offset::offset_set(&region, -r, ctx.tolerance)?);
     let mut notice = Notice::default();
     if cl.is_empty() {
         notice.issue(too_large(tool.diameter, &region).parameter("tool", tool.id));
@@ -281,25 +288,51 @@ fn pocket(
     let mut tp = Toolpath::new();
     let mut from_z = ctx.heights.feed;
     let mut rings = 0;
+    let mut gentle = TipWork::new(op, ctx, ctx.heights.top)?;
     for z in &zs {
-        rings += pocket_level(&mut tp, &lk, &cl, *z, stepover, direction, inside_out, from_z, ctx.tolerance)?;
+        let treated = match &mut gentle {
+            Some(g) => g.plan(&cl, r, *z, &|_| true)?,
+            None => Vec::new(),
+        };
+        let skip: Vec<Poly> = treated.iter().map(|t| t.ring.clone()).collect();
+        let before = tp.moves.len();
+        rings += pocket_level(&mut tp, &lk, &cl, *z, stepover, direction, inside_out, from_z, ctx.tolerance, &skip)?;
+        if let Some(g) = &mut gentle {
+            g.cut(&mut tp, before, &lk, &cl, &treated, *z, from_z, stepover, direction)?;
+        }
         from_z = *z;
     }
     if finishing_stepover > 0.0 {
         let wall = offset::offset_set(&region, -(tool.radius() + ctx.stock_to_leave_radial), ctx.tolerance)?;
+        let wall = polyline::normalize_set(&wall);
+        // The tips keep the finishing stock over their whole height until now.
+        let treated = match &mut gentle {
+            // (Under the bottom level, so the same tips are not counted twice.)
+            Some(g) => g.plan(&wall, tool.radius() + ctx.stock_to_leave_radial, bottom - 1e-6, &|_| true)?,
+            None => Vec::new(),
+        };
         let passes: Vec<Pass> = wall
             .iter()
+            .filter(|ring| !treated.iter().any(|t| t.ring == **ring))
             .map(|ring| {
                 let oriented = orient_for(ring, direction, polyline::is_ccw(ring));
                 Pass { points: oriented.iter().map(|p| Vec3::new(p.x, p.y, bottom)).collect(), closed: true }
             })
             .collect();
-        lk.run(&mut tp, &passes, Some(&wall), bottom)?;
+        // Entered from above: the way from the last ring may lead over an island.
+        lk.run(&mut tp, &passes, Some(&wall), ctx.heights.feed)?;
+        if let Some(g) = &mut gentle {
+            let before = tp.moves.len();
+            g.cut(&mut tp, before, &lk, &wall, &treated, bottom, ctx.heights.feed, finishing_stepover, direction)?;
+        }
     }
     lk.retract_clearance(&mut tp)?;
     notice.value("levels", zs.len());
     notice.value("rings", rings);
     notice.value("area_mm2", r3(polyline::set_area(&region)));
+    if let Some(g) = &gentle {
+        g.report(op, &mut notice);
+    }
     Ok((tp, notice))
 }
 
@@ -324,7 +357,7 @@ fn adaptive(
     }
     let region = polyline::normalize_set(&ctx.geometry.loops);
     let r = tool.radius() + ctx.stock_to_leave_radial;
-    let cl = offset::offset_set(&region, -r, ctx.tolerance)?;
+    let cl = polyline::normalize_set(&offset::offset_set(&region, -r, ctx.tolerance)?);
     let mut notice = Notice::default();
     if cl.is_empty() {
         notice.issue(too_large(tool.diameter, &region).parameter("tool", tool.id));
@@ -342,10 +375,21 @@ fn adaptive(
     let mut from_z = ctx.heights.feed;
     let mut trochoids = 0usize;
     let mut rings = 0usize;
+    let mut gentle = TipWork::new(op, ctx, ctx.heights.top)?;
+    let smoothed = polyline::normalize_set(&smoothed);
     for z in &zs {
-        let (r, t) = adaptive_level(&mut tp, &lk, &cl, &smoothed, *z, load, direction, from_z, ctx.tolerance)?;
-        rings += r;
+        let treated = match &mut gentle {
+            Some(g) => g.plan(&smoothed, r, *z, &|_| true)?,
+            None => Vec::new(),
+        };
+        let skip: Vec<Poly> = treated.iter().map(|t| t.ring.clone()).collect();
+        let before = tp.moves.len();
+        let (n, t) = adaptive_level(&mut tp, &lk, &cl, &smoothed, *z, load, direction, from_z, ctx.tolerance, &skip)?;
+        rings += n;
         trochoids += t;
+        if let Some(g) = &mut gentle {
+            g.cut(&mut tp, before, &lk, &smoothed, &treated, *z, from_z, load, direction)?;
+        }
         from_z = *z;
     }
     lk.retract_clearance(&mut tp)?;
@@ -353,6 +397,9 @@ fn adaptive(
     notice.value("rings", rings);
     notice.value("trochoids", trochoids);
     notice.value("optimal_load_mm", r3(load));
+    if let Some(g) = &gentle {
+        g.report(op, &mut notice);
+    }
     Ok((tp, notice))
 }
 
@@ -412,7 +459,8 @@ fn edge_left_behind(from: &[Poly], to: &[Poly], keep: f64) -> bool {
 
 /// One level of adaptive clearing of the cutter-location region `cl` (its corner-rounded form
 /// `smoothed` gives the rings): inside-out rings at the optimal load with trochoids where a
-/// ring first meets uncut material. Returns the rings and trochoids made.
+/// ring first meets uncut material. `skip` are rings of the region's own edge to leave out.
+/// Returns the rings and trochoids made.
 #[allow(clippy::too_many_arguments)]
 pub fn adaptive_level(
     tp: &mut Toolpath,
@@ -424,6 +472,7 @@ pub fn adaptive_level(
     direction: Direction,
     from_z: f64,
     tol: f64,
+    skip: &[Poly],
 ) -> Result<(usize, usize)> {
     let mut trochoids = 0usize;
     let mut rings = 0usize;
@@ -439,6 +488,9 @@ pub fn adaptive_level(
         let mut last = tp.last_position().map(|p| Vec2::new(p.x, p.y));
         for rings_at in family.iter().rev() {
             for ring in rings_at {
+                if skip.contains(ring) {
+                    continue;
+                }
                 let is_outer = polyline::is_ccw(ring);
                 let oriented = orient_for(ring, direction, is_outer);
                 let oriented = match last {
@@ -562,14 +614,46 @@ fn contour(
     let mut tabs_placed: Option<u32> = None;
     let mut from_z = ctx.heights.feed;
     let mut pass_count = 0usize;
+    let gentle = &op.gentle_tips;
+    let treat = !gentle.is_off();
+    if treat {
+        gentle.check()?;
+    }
+    if treat && (side == Side::On || tabs.0 > 0) {
+        notice.issue(Issue::warning(
+            "gentle_tips",
+            "gentle tips need a contour beside the part (side outside or inside) without tabs: the tips are finished as usual",
+        ));
+    }
+    let treat = treat && side != Side::On && tabs.0 == 0;
+    let tip_feed = gentle.tip_feed(tool);
+    let mut tips_seen = TipCount::default();
+    let mut tip_from = ctx.heights.top;
+    // The depth steps at the tips over the whole height, and how many of them are done.
+    let mut tip_steps = 0usize;
+    if treat {
+        let mut from = ctx.heights.top;
+        for z in &zs {
+            tip_steps += levels(from, *z, gentle.stepdown)?.len();
+            from = *z;
+        }
+    }
+    let mut tip_step = 0usize;
     for z in &zs {
-        for (extra, _finish) in &offsets {
+        let steps = if treat { levels(tip_from, *z, gentle.stepdown)? } else { Vec::new() };
+        let before = tp.moves.len();
+        for (k, (extra, _finish)) in offsets.iter().enumerate() {
             let d = match side {
                 Side::On => 0.0,
                 Side::Outside => r + extra,
                 Side::Inside => r + extra,
             };
-            let cl = if side == Side::On { loops.clone() } else { contour_cl(&loops, side, d, ctx.tolerance)? };
+            // The normal finish keeps to the wall of this level's last step at the tips.
+            let gentle_pass = treat && k + 1 == offsets.len();
+            let step_off = |i: usize| gentle.wall_offset(tip_step + i, tip_steps);
+            let level_off = if gentle_pass { step_off(steps.len().saturating_sub(1)) } else { 0.0 };
+            let tip_d = d + level_off;
+            let cl = if side == Side::On { loops.clone() } else { contour_cl(&loops, side, tip_d, ctx.tolerance)? };
             if cl.is_empty() && side == Side::Inside {
                 notice.issue(
                     Issue::error("tool_too_large", format!("a {:.2} mm tool does not fit inside the contour", tool.diameter))
@@ -581,6 +665,58 @@ fn contour(
             for ring in &cl {
                 // Outside a boss the tool is outside the loop; inside a pocket, inside it.
                 let pocket_like = side == Side::Inside;
+                // The last pass leaves the sharp tips to passes of their own.
+                if gentle_pass {
+                    // Everything with the material on its left.
+                    let flip = |p: &Poly| -> Poly { if pocket_like { p.iter().rev().copied().collect() } else { p.clone() } };
+                    let part: Vec<Poly> = loops.iter().map(flip).collect();
+                    if let Some(plan) = tips::plan(&part, &flip(ring), tip_d, gentle, ctx.fibre, ctx.tolerance, None)? {
+                        // The passes before it that ran beside the tips.
+                        let beside = offsets.iter().map(|o| o.0 - extra).filter(|o| *o > 1e-9).fold(f64::INFINITY, f64::min);
+                        if beside.is_finite() {
+                            let eased = tool.feeds.cutting * gentle.roughing_speed;
+                            tip_passes::slow_beside(&mut tp, before, plan.tips.iter(), beside * tip_passes::BESIDE, eased)?;
+                        }
+                        tips_seen.add(&plan, *z);
+                        // The steps above it, each at its own distance from the wall.
+                        let mut at_step: Vec<Vec<tips::Tip>> = Vec::new();
+                        for i in 0..steps.len() {
+                            let mut found = Vec::new();
+                            if gentle.wall_step != 0.0 && i + 1 < steps.len() {
+                                let di = d + step_off(i);
+                                for ring in &contour_cl(&loops, side, di, ctx.tolerance)? {
+                                    if let Some(p) = tips::plan(&part, &flip(ring), di, gentle, ctx.fibre, ctx.tolerance, None)? {
+                                        found.extend(p.tips);
+                                    }
+                                }
+                            }
+                            at_step.push(found);
+                        }
+                        for tip in &plan.tips {
+                            let mut above = (tip_from < ctx.heights.top).then_some(tip_from);
+                            for (step, others) in steps.iter().zip(&at_step) {
+                                // The same tip at this step's distance: the one that starts beside it.
+                                let same = |t: &&tips::Tip| match (t.right.first(), tip.right.first()) {
+                                    (Some(a), Some(b)) => a.dist(*b) < 1.0,
+                                    _ => false,
+                                };
+                                let t = others.iter().find(same).unwrap_or(tip);
+                                let sides = if gentle.left_first { [&t.left, &t.right] } else { [&t.right, &t.left] };
+                                for path in sides {
+                                    tip_pass(&mut tp, &lk, path, *step, above, tip_feed, t.slow)?;
+                                    pass_count += 1;
+                                }
+                                above = Some(*step);
+                            }
+                        }
+                        if !plan.tips.is_empty() {
+                            let rest = tip_passes::pieces(&plan, *z, direction);
+                            pass_count += rest.len();
+                            tip_passes::cut_rest(&mut tp, &lk, &rest, None, from_z)?;
+                            continue;
+                        }
+                    }
+                }
                 let oriented = orient_for(ring, direction, pocket_like);
                 let (pts, placed) = with_tabs(&oriented, *z, bottom, tabs, ctx.tolerance, &|i, dense| supported(i, dense, d));
                 if tabs.0 > 0 && placed < tabs_placed.unwrap_or(u32::MAX) && *z < bottom + tabs.2 - 1e-9 {
@@ -597,10 +733,15 @@ fn contour(
             lk.run(&mut tp, &passes, None, from_z)?;
         }
         from_z = *z;
+        tip_from = *z;
+        tip_step += steps.len();
     }
     lk.retract_clearance(&mut tp)?;
     notice.value("levels", zs.len());
     notice.value("passes", pass_count);
+    if treat {
+        tips_seen.report(gentle, tip_feed, ctx.fibre.is_some(), &mut notice);
+    }
     if let Some(placed) = tabs_placed {
         notice.value("tabs_placed", placed);
         if placed < tabs.0 {

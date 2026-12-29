@@ -283,7 +283,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("cam.tool.list", "Tools", tool_list).icon("cam").params("lists the tool library").noundo(),
     CommandSpec::new("cam.setup.create", "Create Setup", setup_create).at("MANUFACTURE", "SETUP")
         .icon("cam")
-        .params("name?; bodies?: body names to machine (default all); fixtures?: body names to avoid; wcs?: {origin: [x,y,z], z: [x,y,z], x: [x,y,z]} in design coordinates (default the design's origin and axes); stock?: {mode: relative_box, x_neg, x_pos, y_neg, y_pos, z_neg, z_pos} | {mode: fixed_box, min, max} | {mode: relative_cylinder, axis: x|y|z, radial, start, end} | {mode: fixed_cylinder, axis, radius, start, end} | {mode: from_setup, setup?: id (default the setup before)}: what the earlier setup's operations left, for rest machining the other side (default a box 1 mm around the model, flush at the bottom, for the first setup; from_setup for every later one); flip?: x | y: the WCS of the setup before turned over about its x or y axis, the origin at the turned-over stock's front-left top corner (machining the bottom: every operation is measured from this origin); origin?: [x,y,z] | {point: construction point name}: the origin at this coordinate (design coordinates, axes kept; what picking a point on the model gives) or at a point the designer placed; origin_at?: {of: stock | model, x: left | center | right, y: front | center | back, z: top | middle | bottom} (default the stock's top front-left corner): the origin at that point of the stock's or the model's box, in the setup's axes; a fixed stock stays where it is; machine?: three_axis | four_axis_a | trunnion_ac | trunnion_bc | head_head_bc | carvera | carvera_4axis | carvera_air | carvera_air_4axis | z1 | z1_4axis or a machine object (cam.machine.list); program?: name for the post. Returns the setup with its id and the resolved stock"),
+        .params("name?; bodies?: body names to machine (default all); fixtures?: body names to avoid; wcs?: {origin: [x,y,z], z: [x,y,z], x: [x,y,z]} in design coordinates (default the design's origin and axes); stock?: {mode: relative_box, x_neg, x_pos, y_neg, y_pos, z_neg, z_pos} | {mode: fixed_box, min, max} | {mode: relative_cylinder, axis: x|y|z, radial, start, end} | {mode: fixed_cylinder, axis, radius, start, end} | {mode: from_setup, setup?: id (default the setup before)}: what the earlier setup's operations left, for rest machining the other side (default a box 1 mm around the model, flush at the bottom, for the first setup; from_setup for every later one); flip?: x | y: the WCS of the setup before turned over about its x or y axis, the origin at the turned-over stock's front-left top corner (machining the bottom: every operation is measured from this origin); origin?: [x,y,z] | {point: construction point name}: the origin at this coordinate (design coordinates, axes kept; what picking a point on the model gives) or at a point the designer placed; origin_at?: {of: stock | model, x: left | center | right, y: front | center | back, z: top | middle | bottom} (default the stock's top front-left corner): the origin at that point of the stock's or the model's box, in the setup's axes; a fixed stock stays where it is; machine?: three_axis | four_axis_a | trunnion_ac | trunnion_bc | head_head_bc | carvera | carvera_4axis | carvera_air | carvera_air_4axis | z1 | z1_4axis or a machine object (cam.machine.list); fibre_deg?: direction of the stock's fibre (wood grain) in degrees from the WCS's X, for gentle_tips; program?: name for the post. Returns the setup with its id and the resolved stock"),
     CommandSpec::new("cam.setup.set", "Edit Setup", setup_set).icon("cam").params("setup: id; any cam.setup.create field (flip: x | y turns the setup's WCS over, the origin at the stock's new front-left top corner): changes a setup; its toolpaths, and those of setups that carry its stock over, show as stale"),
     CommandSpec::new("cam.setup.remove", "Remove Setup", setup_remove).icon("cam").params("setup: id: removes a setup and its operations"),
     CommandSpec::new("cam.setup.list", "Setups", setup_list).icon("cam").params("lists the setups with their operations").noundo(),
@@ -299,7 +299,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("material?: aluminium | wood | plastic (the stock's material; aluminium is a 6061-T6 class alloy): what the job is cut from; each roughing operation's generate notice then estimates its spindle load (force, torque, power against the spindle's power at the tool's speed). Returns the job"),
     CommandSpec::new("cam.operation.add", "Add Operation", operation_add)
         .icon("cam")
-        .params("setup: id; type: see cam.operation.kinds; tool: id; name?; geometry?: {source: stock} | {source: silhouette, within_heights?: the part's outline between the operation's top and bottom heights} | {source: loops, loops: [[[x,y],…],…]} | {source: sketch, feature} | {source: faces, points: [[x,y,z],…]} | {source: holes, points, diameter?} | {source: chains, bottom: [[x,y,z],…], top: […]} | {source: rails, first, second}; boundary?: where an area operation (3D roughing and finishing) may machine: a source name or {source: auto | stock | part | bounding_box | selection | rest, containment: auto | inside | center | outside, offset, clip_to_stock, avoid_fixtures, fixture_clearance} (auto: roughing clears a ring a tool wide around the part's outline, wall finishing runs outside it, surface finishing keeps the tool's centre on the part, a selection bounds it; each notice says which and why); heights?: {clearance|retract|feed|top|bottom: {from: stock_top|stock_bottom|model_top|model_bottom|origin|absolute, offset} or a number (absolute)}; linking?: {ramp: {type: plunge|helix|zigzag|profile, angle_deg, diameter}, lead_in/lead_out: {radius, sweep_deg, distance}, stay_down_distance, minimum_retract}; tolerance? (0.01); stock_to_leave_radial?, stock_to_leave_axial?; rest_machining?; orientation?: {origin, z, x} relative to the WCS for 3+2 work; plus the kind's own parameters at the top level (stepover, stepdown, direction: climb|conventional|both, …). Returns the operation, with issues for unknown parameters"),
+        .params("setup: id; type: see cam.operation.kinds; tool: id; name?; geometry?: {source: stock} | {source: silhouette, within_heights?: the part's outline between the operation's top and bottom heights} | {source: loops, loops: [[[x,y],…],…]} | {source: sketch, feature} | {source: faces, points: [[x,y,z],…]} | {source: holes, points, diameter?} | {source: chains, bottom: [[x,y,z],…], top: […]} | {source: rails, first, second}; boundary?: where an area operation (3D roughing and finishing) may machine: a source name or {source: auto | stock | part | bounding_box | selection | rest, containment: auto | inside | center | outside, offset, clip_to_stock, avoid_fixtures, fixture_clearance} (auto: roughing clears a ring a tool wide around the part's outline, wall finishing runs outside it, surface finishing keeps the tool's centre on the part, a selection bounds it; each notice says which and why); heights?: {clearance|retract|feed|top|bottom: {from: stock_top|stock_bottom|model_top|model_bottom|origin|absolute, offset} or a number (absolute)}; linking?: {ramp: {type: plunge|helix|zigzag|profile, angle_deg, diameter}, lead_in/lead_out: {radius, sweep_deg, distance}, stay_down_distance, minimum_retract}; tolerance? (0.01); stock_to_leave_radial?, stock_to_leave_axial?; rest_machining?; gentle_tips?: true | false or {max_angle_deg (30), thickness_along (2.5), thickness_across (5), stepdown (1.5), feed (half the tool's cutting feed), start_clearance (2), exit_distance (10), exit_offset (0.3), overlap (2), wall_step (0: added to the distance from the wall at each depth step; below 0 the first step stays off and the last cuts to size), left_first (false), slow_thickness (0: the tip feed for the whole pass, else until the tip is this thick), roughing_speed (0.7: share of the cutting feed at which the roughing beside a tip runs)}: contour2d, pocket2d, adaptive2d, pocket3d, adaptive3d and contour3d cut each tip of max_angle_deg or sharper on passes of its own at every level, one along each side from just past the tip towards the thicker part, until the part is thickness_across (a tip across the setup's fibre_deg) or thickness_along (along it) thick; there they curve off the surface, exit_offset over exit_distance, and the normal finish curves on; orientation?: {origin, z, x} relative to the WCS for 3+2 work; plus the kind's own parameters at the top level (stepover, stepdown, direction: climb|conventional|both, …). Returns the operation, with issues for unknown parameters"),
     CommandSpec::new("cam.operation.set", "Edit Operation", operation_set).icon("cam").params("operation: id; any cam.operation.add field (type included): changes an operation; cam.generate again afterwards"),
     CommandSpec::new("cam.operation.remove", "Remove Operation", operation_remove).icon("cam").params("operation: id"),
     CommandSpec::new("cam.toolpath.visibility", "Show/Hide Toolpath", toolpath_visibility)
@@ -635,9 +635,22 @@ fn setup_json(s: &Session, st: &Setup) -> Value {
         "stock_resolved": stock,
         "model_bounds_wcs": bounds.map(|b| json!({"min": b.min, "max": b.max})),
         "machine": {"name": st.machine.name, "axes": st.machine.axis_count(), "tcp": st.machine.tcp, "known": st.machine.is_known()},
+        "fibre_deg": st.fibre_deg,
         "program": st.program,
         "operations": ops,
     })
+}
+
+/// The stock's fibre direction (`fibre_deg`, degrees from the WCS's X; null: not known).
+fn fibre_param(p: &Value, cmd: &str, current: Option<f64>) -> Result<Option<f64>> {
+    match p.get("fibre_deg") {
+        None => Ok(current),
+        Some(Value::Null) => Ok(None),
+        Some(v) => match num(p, "fibre_deg").filter(|a| a.is_finite() && a.abs() <= 360.0) {
+            Some(a) => Ok(Some(a)),
+            None => Err(bad(cmd, format!("fibre_deg is the direction of the fibre in degrees from X (-360 to 360), or null, got {v}"))),
+        },
+    }
 }
 
 fn setup_create(s: &mut Session, p: &Value) -> Result<Value> {
@@ -677,6 +690,7 @@ fn setup_create(s: &mut Session, p: &Value) -> Result<Value> {
         stock,
         machine,
         operations: Vec::new(),
+        fibre_deg: fibre_param(p, cmd, None)?,
         program: str_(p, "program").unwrap_or_default().to_string(),
     };
     previous_setup(s, &setup).map_err(|e| bad(cmd, e.to_string()))?;
@@ -712,6 +726,7 @@ fn setup_set(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(m) = p.get("machine") {
         st.machine = machine_param(s, m, cmd, Some(&st.machine))?;
     }
+    st.fibre_deg = fibre_param(p, cmd, st.fibre_deg)?;
     if let Some(prog) = str_(p, "program") {
         st.program = prog.to_string();
     }
@@ -988,6 +1003,7 @@ const COMMON_KEYS: &[&str] = &[
     "rest_machining",
     "orientation",
     "boundary",
+    "gentle_tips",
     "id",
 ];
 
@@ -1121,6 +1137,27 @@ fn operation_from(p: &Value, cmd: &str, base: Value, setup: &Setup, tools: &cam:
             bad(cmd, format!("boundary: {e} (source: auto | stock | part | bounding_box | selection | rest; containment: auto | inside | center | outside; offset, clip_to_stock, avoid_fixtures, fixture_clearance)"))
         })?;
         v["boundary"] = base;
+    }
+    if let Some(g) = p.get("gentle_tips") {
+        // On or off alone, or the fields (which turn it on unless they say otherwise).
+        let given = match g {
+            Value::Bool(on) => json!({"enabled": on}),
+            Value::Object(o) if !o.is_empty() && !o.contains_key("enabled") => {
+                let mut o = o.clone();
+                o.insert("enabled".into(), json!(true));
+                Value::Object(o)
+            }
+            other => other.clone(),
+        };
+        let hint = "true | false | {max_angle_deg, thickness_along, thickness_across, stepdown, start_clearance, exit_distance, exit_offset, overlap, wall_step, slow_thickness (mm), feed (mm/min), roughing_speed (0.05 to 1, of the cutting feed), left_first (true | false)}";
+        if !given.is_object() {
+            return Err(bad(cmd, format!("gentle_tips: {hint}")));
+        }
+        let mut base = v.get("gentle_tips").cloned().unwrap_or_else(|| serde_json::to_value(cam::tips::GentleTips::default()).unwrap_or(Value::Null));
+        merge_json(&mut base, &given, &[]);
+        let set = serde_json::from_value::<cam::tips::GentleTips>(base.clone()).map_err(|e| bad(cmd, format!("gentle_tips: {e} ({hint})")))?;
+        set.check().map_err(|e| bad(cmd, format!("{e} ({hint})")))?;
+        v["gentle_tips"] = base;
     }
     for k in ["tolerance", "stock_to_leave_radial", "stock_to_leave_axial", "rest_machining"] {
         if let Some(x) = p.get(k) {
@@ -1400,6 +1437,7 @@ fn setup_signature_with(s: &Session, st: &Setup, ends: &BTreeMap<u64, (u64, u64)
         serde_json::to_string(&st.stock),
         serde_json::to_string(&st.machine),
         serde_json::to_string(&s.doc.manufacture.material),
+        serde_json::to_string(&st.fibre_deg),
     ] {
         part.unwrap_or_default().hash(&mut h);
     }
@@ -2071,6 +2109,7 @@ struct Prepared {
     setup: u64,
     tool: Tool,
     machine: cam::machine::Machine,
+    fibre: Option<Vec2>,
     orient: Frame,
     model_mesh: Option<cam::dropcutter::DropMesh>,
     fixture_mesh: Option<cam::dropcutter::DropMesh>,
@@ -2160,6 +2199,11 @@ fn prepare_one(
         setup: st.id,
         tool,
         machine: st.machine.clone(),
+        fibre: st.fibre_deg.map(|a| {
+            let (y, x) = a.to_radians().sin_cos();
+            let d = orient.dir_to_local(Vec3::new(x, y, 0.0));
+            Vec2::new(d.x, d.y)
+        }),
         orient,
         model_mesh,
         fixture_mesh,
@@ -2182,6 +2226,7 @@ fn compute(pr: Prepared, rest: Option<&cam::simulate::StockMap>) -> Generated {
         setup,
         tool,
         machine,
+        fibre,
         orient,
         model_mesh,
         fixture_mesh,
@@ -2226,6 +2271,7 @@ fn compute(pr: Prepared, rest: Option<&cam::simulate::StockMap>) -> Generated {
         rest_floor: rest_map.and(rest.and_then(|r| r.floor.as_ref())),
         boundary: cam::boundary::Plan::new(&op.boundary, &op.kind, has_selection, has_model, rest_map.is_some()),
         boundary_cache: Default::default(),
+        fibre,
         accelerated: Default::default(),
     };
     let (tp, n) = match cam::ops::generate(&op, &ctx) {
@@ -3218,6 +3264,7 @@ fn part_inputs(s: &mut Session, p: &Value, cmd: &str) -> Result<PartInputs> {
         stock: Stock::default(),
         machine: cam::machine::Machine::three_axis(),
         operations: Vec::new(),
+        fibre_deg: None,
         program: String::new(),
     });
     if p.get("bodies").is_some() {

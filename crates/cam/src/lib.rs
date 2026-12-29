@@ -14,6 +14,7 @@
 //! - [`polyline`], [`offset`]: 2D polygon utilities and offsetting, the heart of 2.5D work.
 //! - [`heightmap`], [`dropcutter`]: cutter-location surfaces on meshes, for 3-axis and, in any
 //!   frame, for rotary and 5-axis work.
+//! - [`tips`]: finishing thin, sharp tips flank by flank so they do not break.
 //! - [`linking`]: heights, leads, ramps and helices, and how passes are joined.
 //! - [`ops`]: the operations, each a parameter struct and a generator.
 //! - [`machine`]: kinematics, inverse kinematics and linearisation for 4/5-axis machines.
@@ -45,6 +46,7 @@ pub mod offset;
 pub mod polyline;
 pub mod setup;
 pub mod simulate;
+pub mod tips;
 
 pub mod tool;
 pub mod toolpath;
