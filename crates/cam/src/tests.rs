@@ -5111,7 +5111,7 @@ fn tip_passes_run_on_over_saw_teeth() {
     }
     // An arrow head on a thin shaft is no saw: the passes end at its barbs.
     let v = Vec2::new;
-    let arrow = vec![v(0.0, 0.0), v(-20.0, 3.5), v(-19.0, 1.5), v(-34.0, 1.5), v(-34.0, 30.0), v(-60.0, 30.0)];
+    let arrow = [v(0.0, 0.0), v(-20.0, 3.5), v(-19.0, 1.5), v(-34.0, 1.5), v(-34.0, 30.0), v(-60.0, 30.0)];
     let part: Vec<Vec2> = arrow.iter().copied().chain(arrow.iter().skip(1).rev().map(|p| v(p.x, -p.y))).collect();
     let ring = &crate::offset::offset_set(std::slice::from_ref(&part), 1.0, 0.01).unwrap()[0];
     let p = plan(std::slice::from_ref(&part), ring, 1.0, &GentleTips { thickness_across: 9.0, ..set }, None, 0.01, None).unwrap().unwrap();
